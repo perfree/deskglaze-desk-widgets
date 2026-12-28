@@ -1,0 +1,215 @@
+// 用假的 desk 和假时钟驱动 main.js：node tests/run.mjs [随机种子个数]
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+
+const src = fs.readFileSync(path.resolve(import.meta.dirname, '../main.js'), 'utf8');
+const IDS = ['clock', 'days', 'cal', 'weather', 'music'];
+const flush = () => new Promise(r => setImmediate(r));
+const clone = v => JSON.parse(JSON.stringify(v));
+const INKS = 'fg|fg2|accent|track|#[0-9A-F]{6}', NUM = '-?\\d+(\\.\\d+)?';
+const nums = n => `( ${NUM}){${n}}`;
+const OP = new RegExp(`^(rect${nums(5)} (${INKS})|line${nums(5)} (${INKS})|circle${nums(3)} (${INKS})|icon${nums(3)} [0-9A-F]{4} (${INKS})|text${nums(5)} [lcr] (${INKS}) \\S[^;]*|sprite${nums(4)} \\d+ \\d+ \\d+ (sky|covers)\\.png)$`);
+
+/** 一个装着插件的假主程序 */
+function host({ stored = {}, settings = {}, lang = 'zh', at = new Date(2026, 11, 28, 9, 41, 7).getTime(), net = 'ok' } = {}) {
+  const h = { now: at, net, layers: new Map(), timers: new Map(), stored: clone(stored), opened: [], fetches: [], draws: {}, moves: 0, panel: null, menu: null, bar: null, on: {}, logs: [], most: 0 };
+  let seq = 0;
+  class Clock extends Date { constructor(...a) { a.length ? super(...a) : super(h.now); } static now() { return h.now; } }
+  const wait = (fn, ms, again) => { h.timers.set(++seq, { fn, at: h.now + Math.max(again ? 100 : 4, Number(ms) || 0), again: again && ms }); h.most = Math.max(h.most, h.timers.size); return seq; };
+  const desk = {
+    lang, dark: true, api: 5, settings: { city: '', unit: 'C', zoom: '100', icon: '1', ...settings },
+    bar: v => { h.bar = v; }, menu: v => { assert(Array.isArray(v) && v.length <= 30); h.menu = clone(v); },
+    panel: v => { assert(Array.isArray(v) && v.length < 200); const s = JSON.stringify(v); assert(!/NaN|undefined|null|Infinity/.test(s), s); h.panel = JSON.parse(s); },
+    open: v => h.opened.push(v),
+    on: (k, f) => { (h.on[k] ??= []).push(f); return () => {}; },
+    storage: { get: (k, d) => (k in h.stored ? clone(h.stored[k]) : d), set: (k, v) => { const s = JSON.stringify(v); assert(!/NaN|Infinity/.test(s)); h.stored[k] = JSON.parse(s); } },
+    layer(id, v) {
+      if (v === null) return void h.layers.delete(id);
+      for (const k of ['x', 'y', 'w', 'h', 'glass']) if (k in v) assert(Number.isFinite(v[k]), `${id}.${k}=${v[k]}`);
+      if (v.draw) { assert(v.draw.length <= 500); for (const o of v.draw) assert(OP.test(o), `${id}: ${o}`); h.draws[id] = (h.draws[id] ?? 0) + 1; } else h.moves++;
+      h.layers.set(id, { ...h.layers.get(id), ...v });
+      assert(h.layers.size <= 16);
+    },
+  };
+  const fetch = async url => {
+    h.fetches.push({ url, at: h.now });
+    if (h.net === 'off') throw new Error('offline');
+    if (h.net === 'bad') return { ok: true, status: 200, json: async () => ({ current: {} }) };
+    if (h.net === '500') return { ok: false, status: 500, json: async () => ({}) };
+    if (url.includes('geocoding')) return { ok: true, status: 200, json: async () => (h.net === 'none' ? {} : { results: [{ name: '杭州', latitude: 30.29, longitude: 120.16 }] }) };
+    const t0 = Math.floor(h.now / 3600e3) * 3600, time = Array.from({ length: 72 }, (_, i) => t0 + (i - 5) * 3600);
+    return { ok: true, status: 200, json: async () => ({ utc_offset_seconds: 28800, current: { temperature_2m: 7.4, weather_code: 61, is_day: 1 }, hourly: { time, temperature_2m: time.map((_, i) => i % 9), weather_code: time.map((_, i) => [0, 2, 3, 45, 51, 63, 65, 71, 75, 95, 1234][i % 11]), is_day: time.map((_, i) => i % 2) }, daily: { temperature_2m_max: [11], temperature_2m_min: [-1.2] } }) };
+  };
+  vm.runInNewContext(src, { desk, fetch, Date: Clock, console: { log() {}, warn: (...a) => h.logs.push(a.join(' ')), error: (...a) => { throw new Error(a.join(' ')); } }, setTimeout: (f, ms) => wait(f, ms), setInterval: (f, ms) => wait(f, ms, true), clearTimeout: id => h.timers.delete(id), clearInterval: id => h.timers.delete(id) });
+  h.send = (k, v = {}) => { for (const f of h.on[k] ?? []) f(clone(v)); };
+  h.act = (act, text = '') => h.send('act', { act, text });
+  h.set = v => { Object.assign(desk.settings, v); h.send('set', v); };
+  h.space = (v = {}) => h.send('space', h.last = { w: 1920, h: 1080, scale: 1, full: false, saver: false, idle: false, bar: { x: 0, y: 6, w: 1920, h: 32, low: false, items: [] }, dock: { x: 600, y: 1000, w: 720, h: 72, pos: 0 }, ...v });
+  h.run = async ms => {
+    const end = h.now + ms;
+    for (let n = 0; ; n++) {
+      assert(n < 200000, '定时器停不下来');
+      const [id, t] = [...h.timers].reduce((a, b) => (!a || b[1].at < a[1].at ? b : a), null) ?? [];
+      if (!t || t.at > end) break;
+      h.now = Math.max(h.now, t.at);
+      t.again ? (t.at += t.again) : h.timers.delete(id);
+      t.fn();
+      await flush();
+    }
+    h.now = end;
+    await flush();
+  };
+  h.mouse = (name, type, x, y, button = 0) => h.send('layer', { name, type, x, y, button });
+  h.drag = (name, dx, dy, steps = 6) => {
+    const l = h.layers.get(name), x = l.x + l.w / 2, y = l.y + 8;
+    h.mouse(name, 'down', x, y);
+    for (let i = 1; i <= steps; i++) h.mouse(name, 'move', x + (dx * i) / steps, y + (dy * i) / steps);
+    h.mouse(name, 'up', x + dx, y + dy);
+  };
+  h.check = () => {
+    assert(h.timers.size <= 3, `定时器 ${h.timers.size} 个`);
+    for (const [id, l] of h.layers) { assert(IDS.includes(id)); assert(l.level === 'desktop' && l.glass > 0 && l.w > 0 && l.h > 0); }
+  };
+  return h;
+}
+const boxes = h => [...h.layers.values()];
+const clash = (a, b) => a.x < b.x + b.w - 1 && b.x < a.x + a.w - 1 && a.y < b.y + b.h - 1 && b.y < a.y + a.h - 1;
+const apart = h => { const v = boxes(h); for (let i = 0; i < v.length; i++) for (let j = 0; j < i; j++) assert(!clash(v[i], v[j]), '重叠'); };
+const at = (h, id) => { const l = h.layers.get(id); return [Math.round(l.x), Math.round(l.y)]; };
+const texts = (h, id) => h.layers.get(id).draw.filter(o => o.startsWith('text')).map(o => o.split(' ').slice(8).join(' '));
+const tests = {
+  async 默认布局不重叠也不压图标() {
+    for (const [w, hh] of [[1920, 1080], [2560, 1440], [1536, 864], [1366, 768], [3840, 2160]]) {
+      const h = host(); h.space({ w, h: hh, dock: { x: 0, y: hh - 80, w, h: 72, pos: 0 } }); await h.run(1000);
+      assert.equal(h.layers.size, 5); apart(h);
+      for (const l of boxes(h)) assert(l.x >= 230 && l.y >= 38 && l.x + l.w <= w && l.y + l.h <= hh - 80, `${w}x${hh}`);
+    }
+  },
+  async 拖动后重启还在原位() {
+    const h = host(); h.space(); await h.run(500);
+    h.drag('weather', -900, 120); const p = at(h, 'weather'), q = at(h, 'clock'); await h.run(1000);
+    const g = host({ stored: h.stored }); g.space(); await g.run(500);
+    assert.deepEqual([at(g, 'weather'), at(g, 'clock')], [p, q]);
+    // 主程序对齐后给的位置也要记住
+    g.send('layer', { name: 'weather', type: 'place', x: 300, y: 400 });
+    const k = host({ stored: g.stored }); k.space(); assert.deepEqual(at(k, 'weather'), [300, 400]);
+    // 屏幕临时变小又变回来
+    k.space({ w: 1024, h: 600 }); await k.run(1000); k.check(); for (const l of boxes(k)) assert(l.x >= 0 && l.x + l.w <= 1024 && l.y >= 0 && l.y + l.h <= 600);
+    k.space(); await k.run(1000); assert.deepEqual(at(k, 'weather'), [300, 400]);
+  },
+  async 拖动时只挪位置() {
+    const h = host(); h.space(); await h.run(500);
+    const n = { ...h.draws }, l = h.layers.get('music'), x = l.x + 80, y = l.y + 5;
+    h.mouse('music', 'down', x, y); for (let i = 0; i < 40; i++) h.mouse('music', 'move', x - i * 5, y); h.mouse('music', 'up', x - 195, y);
+    assert.deepEqual(h.draws, n);
+  },
+  async 不重复画也不空转() {
+    const h = host(); h.space(); await h.run(500);
+    const n = { ...h.draws }; await h.run(3600e3);
+    assert(h.draws.clock - n.clock <= 61 && h.draws.clock - n.clock >= 59, `一小时画了 ${h.draws.clock - n.clock} 次`);
+    assert.deepEqual([h.draws.cal, h.draws.days, h.draws.music], [n.cal, n.days, n.music]);
+    h.act('sec', '1'); const a = h.draws.clock; await h.run(60e3); assert(Math.abs(h.draws.clock - a - 60) <= 1);
+    for (const s of [{ saver: true }, { idle: true }]) { h.space(s); const b = h.draws.clock; await h.run(120e3); assert(h.draws.clock - b <= 3); }
+    h.space({ full: true }); assert.equal(h.timers.size, 0); const c = { ...h.draws }; await h.run(3600e3); assert.deepEqual(h.draws, c);
+    h.space(); assert(h.draws.clock > c.clock); h.check();
+  },
+  async 过了零点换日子() {
+    const h = host({ at: new Date(2026, 11, 31, 23, 58).getTime() }); h.space(); await h.run(500);
+    assert(texts(h, 'days').includes('元旦') && texts(h, 'cal').includes('31'));
+    await h.run(180e3); assert(texts(h, 'days').includes('今天') && texts(h, 'cal').includes('周五'));
+  },
+  async 天气() {
+    const h = host(); h.space(); await h.run(2 * 3600e3); assert.equal(h.fetches.length, 0, '没填城市不联网');
+    h.set({ city: '杭州' }); await h.run(1000); assert.equal(h.fetches.length, 2); assert(texts(h, 'weather').includes('7°'));
+    await h.run(3600e3 * 3); const n = h.fetches.length; assert(n >= 7 && n <= 9, `${n} 次`);
+    // 断网：旧数据还在，写明时间
+    h.net = 'off'; await h.run(3 * 3600e3); assert(texts(h, 'weather').some(t => /^没连上，这是 \d\d:\d\d 的$/.test(t)) && texts(h, 'weather').includes('7°'));
+    assert(h.fetches.length - n <= 11, `断网时试了 ${h.fetches.length - n} 次`);
+    const g = host({ stored: h.stored, settings: { city: '杭州' }, at: h.now, net: 'off' }); g.space(); await g.run(1000); assert(texts(g, 'weather').includes('7°'), '重启后先显示旧的');
+    for (const net of ['bad', '500']) { g.net = net; await g.run(3600e3); assert(texts(g, 'weather').includes('7°')); }
+    g.net = 'ok'; await g.run(3600e3); assert(texts(g, 'weather').some(t => t.endsWith('更新')));
+    g.set({ unit: 'F' }); assert(texts(g, 'weather').includes('45°'));
+    g.net = 'none'; g.set({ city: '没有这个地方' }); await g.run(3600e3); assert(texts(g, 'weather').includes('找不到这个城市'));
+    const k = g.fetches.length; g.act('on:weather', '0'); await g.run(86400e3); assert.equal(g.fetches.length, k, '关掉后不联网');
+    // 全屏、没人用时不取
+    const b = host({ settings: { city: 'x' } }); b.space({ idle: true }); await b.run(7200e3); b.space({ full: true }); await b.run(7200e3); assert.equal(b.fetches.length, 0);
+  },
+  async 倒数日() {
+    const h = host(); h.space(); h.act('size:days:m'); h.act('tab', '倒数日');
+    for (const t of ['生日 05-20', '考试 2027年6月7日', '妈妈生日 农历8-15', '在一起 2020-01-01', '12-28', '闰日 2-29']) h.act('add', t);
+    assert.equal(h.stored.state.events.length, 6);
+    for (const t of ['', '没有日期', '坏 13-40', '坏 2027-02-30', '坏 0-0']) h.act('add', t);
+    assert.equal(h.stored.state.events.length, 6); assert(h.panel.some(e => e.text?.startsWith('没看懂日期')));
+    assert(texts(h, 'days').includes('今天'));
+    const row = n => h.panel.find(e => e.tag === 'row' && e.text === n);
+    assert.equal(row('妈妈生日').sub, '2027年9月15日 · 农历 · 每年'); assert.equal(row('考试').right, '还有 161 天'); assert.equal(row('在一起').right, '过去 2553 天'); assert.equal(row('闰日').sub, '2027年2月28日 · 每年');
+    h.act('pin:3'); assert(texts(h, 'days').includes('2553')); h.act('del'); assert.equal(h.stored.state.events.length, 5); assert.equal(h.stored.state.pin, -1);
+  },
+  async 农历和节气() {
+    const h = host(); h.space(); h.act('size:cal:l');
+    const want = { '2026-02-17': '春节', '2026-02-16': '除夕', '2025-07-25': '闰六月', '2033-12-22': '闰冬月', '2027-02-06': '春节', '2026-09-25': '中秋', '2021-12-21': '冬至', '2026-02-18': '雨水', '2008-05-21': '小满', '2024-04-04': '清明', '2025-04-04': '清明', '2027-04-05': '清明' };
+    const c = {};
+    vm.runInNewContext(src + '\nglobalThis.t = { note, dn, lunar, term, ymd };', Object.assign(c, { desk: { lang: 'zh', settings: {}, storage: { get: (k, d) => d, set() {} }, on() {}, bar() {}, menu() {}, panel() {} }, console }));
+    for (const [d, t] of Object.entries(want)) assert.equal(c.t.note(c.t.dn(...d.split('-').map(Number))).t, t, d);
+    // 每年正好 24 个节气
+    for (let y = 2000; y < 2100; y++) { let n = 0; for (let i = c.t.dn(y, 1, 1); i < c.t.dn(y + 1, 1, 1); i++) { if (c.t.term(i)) n++; const l = c.t.lunar(i); assert(l && l.d >= 1 && l.d <= 30 && l.m >= 1 && l.m <= 12); } assert.equal(n, 24, y); }
+  },
+  async 播放按钮() {
+    const h = host(); h.space(); h.send('media', { title: 'a;b "c" | d', artist: '', playing: true }); assert(texts(h, 'music').includes('a；b "c" | d'));
+    const hit = x => { const l = h.layers.get('music'); h.mouse('music', 'down', l.x + x, l.y + 114); h.mouse('music', 'up', l.x + x, l.y + 114); };
+    hit(178); hit(230); hit(282); assert.deepEqual(h.opened, [':prev', ':playpause', ':next']);
+    h.drag('music', 100, 0); hit(10); assert.equal(h.opened.length, 3);
+  },
+  async 恢复布局可以撤销() {
+    const h = host(); h.space(); await h.run(500); const p = at(h, 'cal'); h.drag('cal', -700, 200); const q = at(h, 'cal');
+    h.act('reset'); await h.run(1000); assert.deepEqual(at(h, 'cal'), p); h.act('undo'); await h.run(1000); assert.deepEqual(at(h, 'cal'), q); h.check();
+  },
+  async 改大小不重叠() {
+    const h = host(); h.space(); await h.run(500);
+    for (const id of IDS) for (const s of 'sml') { h.act(`size:${id}:${s}`); await h.run(600); apart(h); }
+    h.act('size:cal:m'); h.act('reset'); await h.run(600);
+    for (const z of ['70', '130', '100']) { h.set({ zoom: z }); await h.run(600); apart(h); }
+  },
+  async 坏存档() {
+    for (const state of [null, 5, 'x', [], { cfg: 1, pos: [] }, { cfg: { clock: { on: 'yes', size: 'xl', face: 7 }, cal: null }, pos: { clock: { side: 'q', x: 'a' }, cal: { side: 'l', x: null, y: 1 }, days: { side: 'r', x: 1e9, y: -1e9 } }, events: [null, { n: 1 }, { n: 'a', m: 99, d: 1 }, { n: 'ok', m: 2, d: 30 }], pin: 9, zoom: 'x' }]) {
+      const h = host({ stored: { state, wx: state, place: state }, settings: { city: '杭州', zoom: 'abc' }, net: 'bad' }); h.space(); await h.run(5000); assert.equal(h.layers.size, 5); h.check();
+    }
+  },
+  async 开机时正在全屏() { const h = host(); h.space({ full: true }); await h.run(5000); h.act('on:cal', '0'); assert.equal(h.layers.size, 0); h.space(); await h.run(1000); assert.equal(h.layers.size, 4); h.check(); },
+};
+
+/** 乱点一通 */
+async function monkey(seed) {
+  let s = seed * 7919 + 1;
+  const rnd = n => { s = (s * 1103515245 + 12345) & 0x7fffffff; return Math.floor((s / 0x7fffffff) * n) % n; }, pick = v => v[rnd(v.length)];
+  let h = host({ lang: seed % 3 ? 'zh' : 'en' });
+  h.space();
+  for (let i = 0; i < 260; i++) {
+    const id = pick(IDS), l = h.layers.get(id);
+    const todo = [
+      () => l && h.drag(id, rnd(3000) - 1500, rnd(2000) - 1000, 1 + rnd(5)),
+      () => { if (l) { const x = l.x + rnd(l.w), y = l.y + rnd(l.h), b = rnd(2); h.mouse(id, 'enter', x, y); h.mouse(id, 'down', x, y, b); if (rnd(4)) h.mouse(id, 'up', x, y, b); h.mouse(id, 'leave', x, y); } },
+      () => h.menu.length && h.act(pick(h.menu).act ?? 'x'),
+      () => { const e = pick(h.panel.filter(v => v.act)); h.act(e.act, e.tag === 'switch' ? String(rnd(2)) : e.tag === 'select' ? pick(e.options) : pick(['生日 5-20', '农历12-30', 'x 1999-9-9', '???', ''])); },
+      () => h.set(pick([{ zoom: String(70 + rnd(10) * 10) }, { city: pick(['', '杭州', 'Berlin']) }, { unit: pick(['C', 'F']) }, { icon: pick(['0', '1']) }])),
+      () => h.space(pick([{}, { w: 1366, h: 768 }, { w: 800, h: 600, bar: undefined, dock: undefined }, { w: 3840, h: 1600 }, { saver: true }, { idle: true }, { full: true, bar: undefined, dock: undefined }, { dock: { x: 0, y: 200, w: 70, h: 600, pos: 1 } }, { bar: { x: 0, y: 1040, w: 1920, h: 34, low: true } }])),
+      () => { h.net = pick(['ok', 'off', 'bad', '500', 'none']); },
+      () => h.send('media', pick([{ title: '', artist: '', playing: false }, { title: '歌'.repeat(80), artist: 'x', playing: true }])),
+      () => l && h.send('layer', { name: id, type: 'place', x: rnd(2000), y: rnd(1200) }),
+      () => { h.send(pick(['show', 'hide', 'theme']), { dark: !rnd(2) }); },
+      () => { h = host({ stored: h.stored, at: h.now, lang: seed % 3 ? 'zh' : 'en' }); h.space(); },
+    ];
+    pick(todo)();
+    await h.run(pick([0, 5, 40, 700, 61e3, 1900e3]));
+    h.check();
+  }
+}
+
+let bad = 0;
+const run = async (name, f) => { try { await f(); console.log(`✓ ${name}`); } catch (e) { bad++; console.error(`✗ ${name}\n${e.stack}`); } };
+for (const [k, f] of Object.entries(tests)) await run(k, f);
+const many = Number(process.argv[2]) || 12;
+await run(`随机操作 ${many} 轮`, async () => { for (let i = 0; i < many; i++) try { await monkey(i); } catch (e) { e.stack = `种子 ${i}\n${e.stack}`; throw e; } });
+process.exit(bad ? 1 : 0);
