@@ -90,6 +90,15 @@ const FRESH = {
   weather: { on: true, size: 'm' },
   music: { on: true, size: 'm' },
 };
+// api=5 仍可使用自绘和跟随，独立的系统材质从 API 9 开始。
+const independent = desk.api >= 9;
+const MATERIAL = {
+  follow: L('跟随主程序', 'Follow DeskGlaze'), frost: L('毛玻璃', 'Frosted glass'),
+  liquid: L('液态玻璃', 'Liquid glass'), clear: L('透明', 'Clear'), solid: L('纯色', 'Solid'),
+  paper: L('纸张（自绘）', 'Paper (custom)'), none: L('无底板', 'No background'),
+};
+const materials = independent ? Object.keys(MATERIAL) : ['follow', 'paper', 'none'];
+const percent = v => Number.isInteger(v) && v >= 0 && v <= 100 ? v : -1;
 const old = obj(desk.storage.get('state'));
 const cfg = {}, pos = {};
 for (const id of IDS) {
@@ -97,6 +106,9 @@ for (const id of IDS) {
   cfg[id] = { ...FRESH[id] };
   for (const k in cfg[id]) if (typeof c[k] === typeof cfg[id][k]) cfg[id][k] = c[k];
   if (!HAS[id].includes(cfg[id].size) || !cfg[id].size) cfg[id].size = FRESH[id].size;
+  cfg[id].material = Object.hasOwn(MATERIAL, c.material) && typeof c.material === 'string' ? c.material : 'follow';
+  cfg[id].alpha = percent(c.alpha);
+  cfg[id].blur = percent(c.blur);
   // side 是靠哪边算的：换了分辨率，靠右放的还在右边
   if ((p.side === 'l' || p.side === 'r') && Number.isFinite(p.x) && Number.isFinite(p.y)) pos[id] = { side: p.side, x: p.x, y: p.y };
 }
@@ -166,15 +178,16 @@ function rezoom() {
 
 // ---------- 画 ----------
 
-let ops = [], zones = {}, press = null;
+let ops = [], zones = {}, press = null, palette = null;
+const color = c => palette?.[c] ?? c;
 const n1 = v => Math.round(v * zoom * 10) / 10;
 const put = (name, nums, rest) => ops.push(`${name} ${nums.map(n1).join(' ')} ${rest}`);
-const rect = (x, y, w, h, r, c) => put('rect', [x, y, w, h, r], c);
-const line = (x, y, x2, y2, w, c) => put('line', [x, y, x2, y2, w], c);
-const dot = (x, y, r, c) => put('circle', [x, y, r], c);
-const icon = (x, y, s, code, c) => put('icon', [x, y, s], `${code} ${c}`);
+const rect = (x, y, w, h, r, c) => put('rect', [x, y, w, h, r], color(c));
+const line = (x, y, x2, y2, w, c) => put('line', [x, y, x2, y2, w], color(c));
+const dot = (x, y, r, c) => put('circle', [x, y, r], color(c));
+const icon = (x, y, s, code, c) => put('icon', [x, y, s], `${code} ${color(c)}`);
 // 分号是指令的分隔符，歌名里可能有
-const text = (x, y, w, h, s, al, c, t) => t !== '' && put('text', [x, y, w, h, s], `${al} ${c} ${String(t).replaceAll(';', '；')}`);
+const text = (x, y, w, h, s, al, c, t) => t !== '' && put('text', [x, y, w, h, s], `${al} ${color(c)} ${String(t).replaceAll(';', '；')}`);
 /** 画布没有粗体，斜着错开一点画两遍 */
 const bold = (x, y, w, h, s, al, c, t) => { const d = Math.min(s * 0.014, 0.42); for (const k of [-d, d]) text(x + k, y + k * 0.6, w, h, s, al, c, t); };
 const cell = (file, x, y, w, h, cols, rows, i) => ops.push(`sprite ${[x, y, w, h].map(n1).join(' ')} ${cols} ${rows} ${i} ${file}`);
@@ -473,12 +486,33 @@ const DRAW = { clock: drawClock, days: drawDays, cal: drawCal, weather: drawWeat
 const sent = {}, slide = {};
 let slideTimer = 0;
 const xy = id => ({ x: Math.round(box[id].x * 10) / 10, y: Math.round(box[id].y * 10) / 10 });
+// 插件自己画底板和文字配色。可在这里增加自己的图形、图片、配色，不依赖宿主材质。
+const PAPER = { fg: '#372D24', fg2: '#796650', accent: '#AB492C', track: '#EDE0C9' };
+function background(c) {
+  palette = null;
+  if (c.material === 'paper' || c.material === 'none') {
+    if (c.material === 'paper') {
+      palette = PAPER;
+      const [w, h] = SIZES[c.size];
+      const opacity = independent && c.alpha >= 0 ? Math.round(255 * c.alpha / 100).toString(16).padStart(2, '0').toUpperCase() : '';
+      rect(0, 0, w, h, 18, '#FFF6E5' + opacity);
+      line(22, 6, w - 22, 6, 1, '#D8BC96' + opacity);
+    }
+    return { glass: null };
+  }
+  const plate = { glass: n1(24) };
+  if (!independent) return plate;
+  // 图层是增量更新。重置时要明确发 null，不能省略字段。
+  return { ...plate, material: c.material, alpha: c.alpha < 0 ? null : c.alpha / 100, blur: c.blur < 0 ? null : c.blur / 100 };
+}
 function show(id) {
   if (!scr || scr.full) return;
   if (!cfg[id].on) { if (sent[id]) { desk.layer(id, null); delete sent[id]; } delete slide[id]; return; }
   (ops = []), (zones[id] = []);
+  const plate = background(cfg[id]);
   DRAW[id](cfg[id]);
-  const v = { w: n1(SIZES[cfg[id].size][0]), h: n1(SIZES[cfg[id].size][1]), level: 'desktop', glass: n1(24), draw: ops };
+  palette = null;
+  const v = { w: n1(SIZES[cfg[id].size][0]), h: n1(SIZES[cfg[id].size][1]), level: 'desktop', ...plate, draw: ops };
   const s = JSON.stringify(v);
   if (s === sent[id]) return;
   desk.layer(id, sent[id] ? v : { ...v, ...xy(id) });
@@ -543,8 +577,25 @@ function tick() {
 let tab = 'clock', undo = null, oops = '';
 const sizeRow = id => ({ tag: 'select', options: [...HAS[id]].map(s => SIZE_NAME[s]), value: SIZE_NAME[cfg[id].size], act: `size:${id}` });
 const FACE = { hands: L('指针', 'Analog'), digits: L('数字', 'Digital') }, H12 = [L('24 小时', '24-hour'), L('12 小时', '12-hour')], SUN = [L('周一开始', 'From Monday'), L('周日开始', 'From Sunday')];
+function appearance(id) {
+  const c = cfg[id], m = materials.includes(c.material) ? c.material : 'follow';
+  const rows = [{ tag: 'select', drop: true, text: L('材质', 'Material'), options: materials.map(k => MATERIAL[k]), value: MATERIAL[m], act: `material:${id}` }];
+  if (!independent) {
+    rows.push({ tag: 'text', dim: true, size: 11, text: L('更新主程序至 API 9 可独立设置玻璃材质和强度', 'Update DeskGlaze to API 9 for individual glass settings') });
+    return rows;
+  }
+  // 滑到最左端可单独恢复跟随，0% 是有效值。
+  function slider(k, label, min = 0, fallback = L('跟随', 'Inherit')) {
+    const value = c[k] < 0 ? min - 1 : Math.max(min, c[k]);
+    rows.push({ tag: 'slider', text: label, min: min - 1, max: 100, step: 1, value, right: value < min ? fallback : `${value}%`, act: `${k}:${id}` });
+  }
+  if (m !== 'none') slider('alpha', L('底色不透明度', 'Background opacity'), m === 'solid' ? 90 : 0, m === 'paper' ? L('默认', 'Default') : undefined);
+  if (['follow', 'liquid', 'frost'].includes(m)) slider('blur', L('模糊度', 'Blur'));
+  if (m !== 'follow' || c.alpha >= 0 || c.blur >= 0) rows.push({ tag: 'button', text: L('恢复跟随主程序', 'Reset appearance'), act: `inherit:${id}` });
+  return rows;
+}
 function options(id) {
-  const c = cfg[id], v = [sizeRow(id)];
+  const c = cfg[id], v = [sizeRow(id), ...appearance(id)];
   if (id === 'clock') {
     v.push({ tag: 'select', options: Object.values(FACE), value: FACE[c.face], act: 'face' });
     if (c.face === 'digits') v.push({ tag: 'select', options: H12, value: H12[+c.h12], act: 'h12' });
@@ -602,6 +653,18 @@ desk.on('act', ({ act, text: raw }) => {
   if (a !== 'add') oops = '';
   if (a === 'on' && cfg[b]) { cfg[b].on = (c ?? t) === '1'; if (cfg[b].on) tab = b; relay(b); }
   if (a === 'size' && cfg[b]) { const s = c ?? [...HAS[b]].find(k => SIZE_NAME[k] === t); if (s && HAS[b].includes(s)) { cfg[b].size = s; relay(b); } }
+  if (a === 'material' && IDS.includes(b)) {
+    const m = materials.find(k => MATERIAL[k] === t);
+    if (m) flip(b, 'material', m);
+  }
+  if ((a === 'alpha' || a === 'blur') && independent && IDS.includes(b) && t && Number.isInteger(Number(t))) {
+    const min = a === 'alpha' && cfg[b].material === 'solid' ? 90 : 0;
+    flip(b, a, Number(t) < min ? -1 : percent(Number(t)));
+  }
+  if (a === 'inherit' && IDS.includes(b)) {
+    Object.assign(cfg[b], { material: 'follow', alpha: -1, blur: -1 });
+    save(); show(b);
+  }
   if (a === 'tab') tab = IDS.find(id => TAB[id] === t) ?? tab;
   if (a === 'manage' && cfg[b]) return open(b);
   if (a === 'face') flip('clock', 'face', t ? (t === FACE.digits ? 'digits' : 'hands') : cfg.clock.face === 'hands' ? 'digits' : 'hands');

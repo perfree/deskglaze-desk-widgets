@@ -8,18 +8,18 @@ const src = fs.readFileSync(path.resolve(import.meta.dirname, '../main.js'), 'ut
 const IDS = ['clock', 'days', 'cal', 'weather', 'music'];
 const flush = () => new Promise(r => setImmediate(r));
 const clone = v => JSON.parse(JSON.stringify(v));
-const INKS = 'fg|fg2|accent|track|#[0-9A-F]{6}', NUM = '-?\\d+(\\.\\d+)?';
+const INKS = 'fg|fg2|accent|track|#[0-9A-F]{6}([0-9A-F]{2})?', NUM = '-?\\d+(\\.\\d+)?';
 const nums = n => `( ${NUM}){${n}}`;
 const OP = new RegExp(`^(rect${nums(5)} (${INKS})|line${nums(5)} (${INKS})|circle${nums(3)} (${INKS})|icon${nums(3)} [0-9A-F]{4} (${INKS})|text${nums(5)} [lcr] (${INKS}) \\S[^;]*|sprite${nums(4)} \\d+ \\d+ \\d+ (sky|covers)\\.png)$`);
 
 /** 一个装着插件的假主程序 */
-function host({ stored = {}, settings = {}, lang = 'zh', at = new Date(2026, 11, 28, 9, 41, 7).getTime(), net = 'ok' } = {}) {
+function host({ api = 9, stored = {}, settings = {}, lang = 'zh', at = new Date(2026, 11, 28, 9, 41, 7).getTime(), net = 'ok' } = {}) {
   const h = { now: at, net, layers: new Map(), timers: new Map(), stored: clone(stored), opened: [], fetches: [], draws: {}, moves: 0, panel: null, menu: null, bar: null, on: {}, logs: [], most: 0 };
   let seq = 0;
   class Clock extends Date { constructor(...a) { a.length ? super(...a) : super(h.now); } static now() { return h.now; } }
   const wait = (fn, ms, again) => { h.timers.set(++seq, { fn, at: h.now + Math.max(again ? 100 : 4, Number(ms) || 0), again: again && ms }); h.most = Math.max(h.most, h.timers.size); return seq; };
   const desk = {
-    lang, dark: true, api: 5, settings: { city: '', unit: 'C', zoom: '100', icon: '1', ...settings },
+    lang, dark: true, api, settings: { city: '', unit: 'C', zoom: '100', icon: '1', ...settings },
     bar: v => { h.bar = v; }, menu: v => { assert(Array.isArray(v) && v.length <= 30); h.menu = clone(v); },
     panel: v => { assert(Array.isArray(v) && v.length < 200); const s = JSON.stringify(v); assert(!/NaN|undefined|null|Infinity/.test(s), s); h.panel = JSON.parse(s); },
     open: v => h.opened.push(v),
@@ -27,7 +27,7 @@ function host({ stored = {}, settings = {}, lang = 'zh', at = new Date(2026, 11,
     storage: { get: (k, d) => (k in h.stored ? clone(h.stored[k]) : d), set: (k, v) => { const s = JSON.stringify(v); assert(!/NaN|Infinity/.test(s)); h.stored[k] = JSON.parse(s); } },
     layer(id, v) {
       if (v === null) return void h.layers.delete(id);
-      for (const k of ['x', 'y', 'w', 'h', 'glass']) if (k in v) assert(Number.isFinite(v[k]), `${id}.${k}=${v[k]}`);
+      for (const k of ['x', 'y', 'w', 'h', 'glass']) if (k in v && !(k === 'glass' && v[k] === null)) assert(Number.isFinite(v[k]), `${id}.${k}=${v[k]}`);
       if (v.draw) { assert(v.draw.length <= 500); for (const o of v.draw) assert(OP.test(o), `${id}: ${o}`); h.draws[id] = (h.draws[id] ?? 0) + 1; } else h.moves++;
       h.layers.set(id, { ...h.layers.get(id), ...v });
       assert(h.layers.size <= 16);
@@ -70,7 +70,7 @@ function host({ stored = {}, settings = {}, lang = 'zh', at = new Date(2026, 11,
   };
   h.check = () => {
     assert(h.timers.size <= 3, `定时器 ${h.timers.size} 个`);
-    for (const [id, l] of h.layers) { assert(IDS.includes(id)); assert(l.level === 'desktop' && l.glass > 0 && l.w > 0 && l.h > 0); }
+    for (const [id, l] of h.layers) { assert(IDS.includes(id)); assert(l.level === 'desktop' && (l.glass === null || l.glass > 0) && l.w > 0 && l.h > 0); }
   };
   return h;
 }
@@ -80,6 +80,54 @@ const apart = h => { const v = boxes(h); for (let i = 0; i < v.length; i++) for 
 const at = (h, id) => { const l = h.layers.get(id); return [Math.round(l.x), Math.round(l.y)]; };
 const texts = (h, id) => h.layers.get(id).draw.filter(o => o.startsWith('text')).map(o => o.split(' ').slice(8).join(' '));
 const tests = {
+  async 独立外观与旧配置() {
+    const h = host({ stored: { state: { cfg: { clock: { face: 'digits' }, cal: { material: 'bad', alpha: 101, blur: '50' } } } } });
+    h.space();
+    const look = (g, id) => { const { material, alpha, blur } = g.layers.get(id); return [material, alpha, blur]; };
+    for (const id of IDS) assert.deepEqual(look(h, id), ['follow', null, null]);
+    assert.equal(h.stored.state.cfg.clock.face, 'digits');
+    const menu = h.panel.find(e => e.act === 'material:clock');
+    assert(menu.drop && menu.options.includes('液态玻璃'));
+    h.act('material:clock', '毛玻璃'); h.act('alpha:clock', '65'); h.act('blur:clock', '0');
+    h.act('material:days', '液态玻璃'); h.act('blur:days', '100');
+    h.drag('clock', -200, 80);
+    const g = host({ stored: h.stored, lang: 'en' }); g.space();
+    assert.deepEqual(look(g, 'clock'), ['frost', 0.65, 0]);
+    assert.deepEqual(look(g, 'days'), ['liquid', null, 1]);
+    assert.deepEqual(look(g, 'music'), ['follow', null, null]);
+    g.act('alpha:clock', '-1');
+    assert.deepEqual(look(g, 'clock'), ['frost', null, 0]);
+    g.act('material:clock', 'Clear'); g.act('alpha:clock', '0');
+    assert.deepEqual(look(g, 'clock'), ['clear', 0, 0]);
+    assert(!g.panel.some(e => e.act === 'blur:clock'));
+    g.act('material:clock', 'Solid'); g.act('alpha:clock', '99');
+    assert.deepEqual(look(g, 'clock'), ['solid', 0.99, 0]);
+    g.act('inherit:clock');
+    assert.deepEqual(look(g, 'clock'), ['follow', null, null]);
+  },
+  async 自绘切换及旧主程序() {
+    for (const api of [5, 9]) {
+      const h = host({ api }); h.space();
+      for (const id of IDS) {
+        h.act(`material:${id}`, '纸张（自绘）');
+        h.act(`alpha:${id}`, '50');
+        const l = h.layers.get(id);
+        assert.equal(l.glass, null);
+        assert(l.draw[0].endsWith(api >= 9 ? '#FFF6E580' : '#FFF6E5'));
+        assert(l.draw.some(o => o.includes('#372D24')));
+        h.act(`material:${id}`, '无底板');
+        assert.equal(h.layers.get(id).glass, null);
+        assert(!h.layers.get(id).draw.some(o => o.includes('#FFF6E5')));
+        h.act(`material:${id}`, '跟随主程序');
+        assert.equal(h.layers.get(id).glass, 24);
+      }
+      if (api < 9) {
+        assert(!h.panel.some(e => e.tag === 'slider'));
+        assert(!('material' in h.layers.get('clock')));
+      }
+      h.check();
+    }
+  },
   async 默认布局不重叠也不压图标() {
     for (const [w, hh] of [[1920, 1080], [2560, 1440], [1536, 864], [1366, 768], [3840, 2160]]) {
       const h = host(); h.space({ w, h: hh, dock: { x: 0, y: hh - 80, w, h: 72, pos: 0 } }); await h.run(1000);
@@ -192,7 +240,7 @@ async function monkey(seed) {
       () => l && h.drag(id, rnd(3000) - 1500, rnd(2000) - 1000, 1 + rnd(5)),
       () => { if (l) { const x = l.x + rnd(l.w), y = l.y + rnd(l.h), b = rnd(2); h.mouse(id, 'enter', x, y); h.mouse(id, 'down', x, y, b); if (rnd(4)) h.mouse(id, 'up', x, y, b); h.mouse(id, 'leave', x, y); } },
       () => h.menu.length && h.act(pick(h.menu).act ?? 'x'),
-      () => { const e = pick(h.panel.filter(v => v.act)); h.act(e.act, e.tag === 'switch' ? String(rnd(2)) : e.tag === 'select' ? pick(e.options) : pick(['生日 5-20', '农历12-30', 'x 1999-9-9', '???', ''])); },
+      () => { const e = pick(h.panel.filter(v => v.act)); h.act(e.act, e.tag === 'switch' ? String(rnd(2)) : e.tag === 'select' ? pick(e.options) : e.tag === 'slider' ? String(e.min + rnd(e.max - e.min + 1)) : pick(['生日 5-20', '农历12-30', 'x 1999-9-9', '???', ''])); },
       () => h.set(pick([{ zoom: String(70 + rnd(10) * 10) }, { city: pick(['', '杭州', 'Berlin']) }, { unit: pick(['C', 'F']) }, { icon: pick(['0', '1']) }])),
       () => h.space(pick([{}, { w: 1366, h: 768 }, { w: 800, h: 600, bar: undefined, dock: undefined }, { w: 3840, h: 1600 }, { saver: true }, { idle: true }, { full: true, bar: undefined, dock: undefined }, { dock: { x: 0, y: 200, w: 70, h: 600, pos: 1 } }, { bar: { x: 0, y: 1040, w: 1920, h: 34, low: true } }])),
       () => { h.net = pick(['ok', 'off', 'bad', '500', 'none']); },
