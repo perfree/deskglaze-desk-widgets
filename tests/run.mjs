@@ -162,10 +162,100 @@ const tests = {
     g.act('home'); assert.equal(g.layers.get('clock').screen,null);
     g.act('pass','0'); assert.equal(g.layers.get('clock').hit,true);
   },
+  async 只留数字与翻页过渡() {
+    const h=host({at:new Date(2026,11,31,23,59,59,950).getTime()}); h.space();
+    h.act('sec','1'); h.act('h12','12 小时'); h.act('section','背景');
+    h.act('back','图片'); h.act('picture','skyline.jpg');
+    const saved=clone(h.stored.state.cfg.clock);
+    h.mouse('clock','down',20,20,1);
+    const item=h.menu.find(row=>row.text==='只留数字');
+    assert(item); h.act(item.act);
+    const clean = layer => {
+      assert.equal(layer.glass,null);
+      assert(layer.draw.length && layer.draw.every(op=>/^(poly|circle) /.test(op)),JSON.stringify(layer.draw.slice(0,2)));
+    };
+    clean(h.layers.get('clock'));
+    assert.deepEqual(h.stored.state.cfg.clock,{...saved,onlyDigits:true});
+    const n=h.draws.clock;
+    for (let i=0;i<14;i++) { await h.run(36); clean(h.layers.get('clock')); }
+    assert(h.draws.clock>n+5);
+    const after=h.draws.clock;await h.run(3200);assert.equal(h.draws.clock,after);
+    const g=host({stored:h.stored});g.space();clean(g.layers.get('clock'));
+    assert(!g.panel.some(row=>['sec','info'].includes(row.act)));
+    g.mouse('clock','down',20,20,1); g.act(g.menu.find(row=>row.text==='恢复完整表盘').act);
+    assert.deepEqual(g.stored.state.cfg.clock,saved);
+    assert(g.layers.get('clock').draw.some(op=>op.endsWith('skyline.jpg')));
+    assert(texts(g,'clock').includes('上午'));
+  },
+  async 无底板数字样式() {
+    const h=host(); h.space(); h.act('h12','12 小时'); h.act('sec','1');
+    h.act('onlyDigits:clock','1');h.act('section','外观');h.act('colorValue','#73FDE0');
+    for (const face of ['经典数字','翻页','点阵','极简','霓虹','数码管','超大透明']) {
+      h.act('face',face);
+      for (const size of ['s','m']) {
+        h.act('size:clock:'+size);
+        h.act('spacing','24');h.act('digitSize','85');h.act('weight','粗');
+        h.act('colon','1');
+        const layer=()=>h.layers.get('clock'), ops=layer().draw;
+        assert.equal(layer().glass,null);
+        assert(ops.some(o=>o.includes('#73FDE0')));
+        assert(!ops.some(o=>/^(img|ring) |track/.test(o)));
+        h.act('colon','0');
+        if(face==='经典数字') {
+          assert(ops.every(o=>o.endsWith('9:41')));
+          assert(layer().draw.every(o=>o.endsWith('941')));
+        } else {
+          assert.equal(layer().draw.length,ops.length-2);
+          assert.equal(texts(h,'clock').length,0);
+        }
+        if (face==='点阵') assert(ops.length<140);
+        if (face==='数码管') assert(ops.length<30);
+      }
+    }
+    h.act('face','指针'); assert(h.layers.get('clock').draw.some(o=>o.startsWith('rect ')));
+    h.act('face','翻页');h.act('export');await flush();
+    const g=host();g.space();g.clip=h.clip;g.act('import');await flush();
+    assert.deepEqual(clone(g.layers.get('clock').draw),clone(h.layers.get('clock').draw));
+    g.act('new'); g.act('onlyDigits:clock2','1'); g.act('onlyDigits:clock','0');
+    assert(g.stored.state.cfg.clock2.onlyDigits && !g.stored.state.cfg.clock.onlyDigits);
+    assert(!g.layers.get('clock2').draw.some(o=>o.startsWith('rect ')));
+  },
+  async 面板分区与独立调色() {
+    const h=host();h.space();
+    const action=k=>h.panel.find(r=>r.act===k);
+    assert(action('onlyDigits:clock') && !action('weight'));
+    h.act('section','外观');
+    assert(action('weight') && action('digitSize') && !action('back') && !action('radius:clock'));
+    h.act('section','背景');
+    assert(action('back') && action('tiles') && !action('weight'));
+    h.act('back','无背景');h.act('tiles','0');
+    assert(!action('swatch') && !action('alpha:clock') && !action('radius:clock'));
+    h.act('section','外观');h.act('swatch','20,50');
+    assert.equal(h.stored.state.cfg.clock.digit,'#000000');
+    assert.equal(h.stored.state.cfg.clock.material,'none');
+    assert(!h.layers.get('clock').draw.some(op=>op.startsWith('rect ')));
+    assert(texts(h,'clock').some(t=>t.includes('周')));
+    h.act('clearColor');assert.equal(h.stored.state.cfg.clock.digit,'');
+    h.act('section','布局');assert(action('size:clock') && action('scale') && action('reset'));
+    for(const type of action('tab').options) {
+      h.act('tab',type);
+      for(const section of action('section').options) {
+        h.act('section',section);
+        if(section==='背景') for (const b of action('back').options) {
+          h.act('back',b);
+          assert.equal(action('back').value,b);
+          assert(h.panel.filter(r=>r.tag==='input').length<=1);
+          assert.equal(!!action('picture'),b==='图片');
+          assert.equal(!!action('swatch'),['纯色','渐变'].includes(b));
+        }
+        assert(h.panel.filter(r=>r.tag==='input').length<=1);
+      }
+    }
+  },
   async 主题背景与导入校验() {
     const h = host({settings:{city:'私有城市'}}); h.space();
     h.act('section','背景'); h.act('back','渐变'); h.act('colorValue','#15223a');
-    h.act('colorField','结束色'); h.act('colorValue','#A14699'); h.act('opacity','50');
+    h.act('colorField','结束色'); h.act('colorValue','#A14699'); h.act('alpha:clock','50');
     const draw=()=>h.layers.get('clock').draw;
     assert(draw()[0].endsWith('#15223A80') && draw().some(o => o.endsWith('#A1469980')));
     h.act('back','图片');h.act('picture','../bad.jpg');assert(!draw().some(o => o.startsWith('img ')));
@@ -192,7 +282,7 @@ const tests = {
     const g=host({stored:h.stored});g.space();g.act('face','翻页');
     assert.equal(g.layers.get('clock').w,324);
     assert.equal(g.stored.state.cfg.clock.material,'tint');
-    g.act('section','背景');g.act('colorField','翻牌');g.act('colorValue','#343A58');
+    g.act('section','外观');g.act('colorField','翻牌');g.act('colorValue','#343A58');
     g.act('colorField','数字');g.act('colorValue','#EFCA88');
     assert(g.layers.get('clock').draw.some(op=>op.includes('#343A58')));
     assert(g.layers.get('clock').draw.some(op=>op.includes('#EFCA88')));
@@ -266,14 +356,14 @@ const tests = {
     const look = (g, id) => { const { material, alpha, blur } = g.layers.get(id); return [material, alpha, blur]; };
     for (const id of IDS) assert.deepEqual(look(h, id), ['follow', null, null]);
     assert.equal(h.stored.state.cfg.clock.face, 'digits');
-    h.act('section', '外观');
+    h.act('section', '背景');
     const menu = h.panel.find(e => e.act === 'material:clock');
     assert(menu.drop && menu.options.includes('液态玻璃'));
     h.act('material:clock', '毛玻璃'); h.act('alpha:clock', '65'); h.act('blur:clock', '0');
     h.act('material:days', '液态玻璃'); h.act('blur:days', '100');
     h.drag('clock', -200, 80);
     const g = host({ stored: h.stored, lang: 'en' }); g.space();
-    g.act('section', 'Appearance');
+    g.act('section', 'Backdrop');
     assert.deepEqual(look(g, 'clock'), ['frost', 0.65, 0]);
     assert.deepEqual(look(g, 'days'), ['liquid', null, 1]);
     assert.deepEqual(look(g, 'music'), ['follow', null, null]);
@@ -289,7 +379,7 @@ const tests = {
   },
   async 自绘切换及旧主程序() {
     for (const api of [5, 9]) {
-      const h = host({ api }); h.space(); h.act('section', '外观');
+      const h = host({ api }); h.space(); h.act('section', '背景');
       for (const id of IDS) {
         h.act(`material:${id}`, '纸张（自绘）');
         h.act(`alpha:${id}`, '50');

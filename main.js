@@ -88,7 +88,8 @@ const SIZES = { s: [156, 156], m: [324, 156], l: [324, 324], w: [520, 112] };
 const SIZE_NAME = { s: L('小', 'Small'), m: L('中', 'Medium'), l: L('大', 'Large'), w: L('宽条','Strip') };
 const HAS = { clock: 'sm', days: 'sm', cal: 'sml', weather: 'sm', music: 'sm', agenda: 'sml', spectrum: 'smlw' };
 const FRESH = {
-  clock: { on: true, size: 's', face: 'hands', h12: false, sec: false, info: 'date', weight: 'regular', animation: true, offset: '' },
+  clock: { on: true, size: 's', face: 'hands', h12: false, sec: false, info: 'date', weight: 'regular', animation: true, offset: '',
+    onlyDigits:false, tiles:true, colon:true, tracks:true, digitSize:100, spacing:0 },
   days: { on: true, size: 's', fest: true, date: true },
   cal: { on: true, size: 'm', lunar: true, sunday: !zh, weekends: false },
   weather: { on: true, size: 'm', updated: true, hours: 'six', city: '' },
@@ -146,6 +147,8 @@ function settings(type, raw) {
     out.face = oneOf(FACE, c.face, base.face);
     out.info = c.info === 'lunar' ? c.info : oneOf(INFO, c.info, base.info);
     out.weight = oneOf(WEIGHT, c.weight, base.weight);
+    out.digitSize = int(c.digitSize,60,100,100);
+    out.spacing = int(c.spacing,0,24,0);
     out.offset = offsetOK(c.offset) ? c.offset : '';
     if (out.face === 'big' && c.beforeBig) {
       const prev = obj(c.beforeBig);
@@ -280,7 +283,11 @@ function zone(id, act, x, y, w, h) {
   if (press?.id === id && press.act === act) rect(x, y, w, h, Math.min(w, h) / 2, 'track');
 }
 
-const seconds = id => cfg[id].sec && !calm(id);
+// 只留数字是显示开关，保留用户此前选择的背景、日期、秒和翻牌。
+const clockText = c => c.face && c.face !== 'hands';
+const bareTime = c => clockText(c) && c.onlyDigits;
+const hasTiles = c => c.face === 'flip' && c.tiles && !bareTime(c);
+const seconds = id => cfg[id].sec && !bareTime(cfg[id]) && !calm(id);
 
 // 数字的笔画中心线，宽 48 高 80。三次曲线在加载时采样，缩放不依赖系统字体。
 function stroke(x, y, ...parts) {
@@ -315,9 +322,12 @@ const NUMERAL = [
 ];
 const SEGMENTS = ['abcdef', 'bc', 'abdeg', 'abcdg', 'bcfg', 'acdfg', 'acdefg', 'abc', 'abcdefg', 'abcdfg'];
 const DOTS = ['0E11111111110E','040C040404040E','0E11010204081F','1E01010E01011E','02060A121F0202','1F10101E01011E','0E10101E11110E','1F010204080808','0E11110E11110E','0E11110F01010E'].map(v => v.match(/../g).map(h => parseInt(h, 16)));
-function matrixDigit(n, x, y, k, weight, ink) {
+function matrixDigit(n, x, y, k, weight, ink, tracks) {
   DOTS[n].forEach((row, j) => {
-    for (let i = 0; i < 5; i++) dot(x + (i - 2) * 12 * k, y + (j - 3) * 13 * k, (3 + weight / 4) * k, row & (16 >> i) ? ink : 'track');
+    for (let i = 0; i < 5; i++) {
+      const lit = row & (16 >> i);
+      if (lit || tracks) dot(x + (i - 2) * 12 * k, y + (j - 3) * 13 * k, (3 + weight / 4) * k, lit ? ink : 'track');
+    }
   });
 }
 // 绕横轴翻转。先将笔画裁到半张牌内，再按叶片投影压缩纵坐标。
@@ -343,11 +353,14 @@ function halfStroke(points, y, half, scale, width, ink) {
   }
   emit();
 }
-function numeral(n, x, y, k, weight, ink, led, half = 0, scale = 1) {
+function numeral(n, x, y, k, weight, ink, led, half = 0, scale = 1, tracks = true) {
   x -= 24 * k; y -= 40 * k;
   const b = weight * k;
   if (led) {
-    const bar = (name, dx, dy, w, h) => rect(x + dx * k - w / 2, y + dy * k - h / 2, w, h, b * 0.38, SEGMENTS[n].includes(name) ? ink : 'track');
+    const bar = (name, dx, dy, w, h) => {
+      const lit = SEGMENTS[n].includes(name);
+      if (lit || tracks) rect(x + dx * k - w / 2, y + dy * k - h / 2, w, h, b * 0.38, lit ? ink : 'track');
+    };
     for (const [key, dy] of [['a', 0], ['g', 40], ['d', 80]]) bar(key, 24, dy, 48 * k - b - 3 * k, b);
     for (const [key, dx, dy] of [['b', 48, 20], ['c', 48, 60], ['e', 0, 60], ['f', 0, 20]]) bar(key, dx, dy, b, 40 * k - b - 3 * k);
     return;
@@ -391,22 +404,23 @@ function digital(c, d, day, id) {
   const half = c.h12 ? (H < 12 ? L('上午', 'AM') : L('下午', 'PM')) : '';
   const date = c.info === 'time' ? '' : short(v.m, v.d) + '  ' + (zh ? WEEK[v.w] : WEEK[v.w].slice(0, 3));
   const extra = c.info === 'lunar' && zh ? lunarText(day) : ['week', 'lunar'].includes(c.info) ? L(`第 ${weekNo(day)} 周`, `Week ${weekNo(day)}`) : '';
-  const sec = seconds(id), footer = !!(date || half || sec), flip = c.face === 'flip', led = c.face === 'led';
+  const sec = seconds(id), footer = !bareTime(c) && !!(date || half || sec), flip = c.face === 'flip', led = c.face === 'led';
+  const motion = flip && flipState(id, hours + minutes), tracks = !bareTime(c) && c.tracks;
+  const digitScale = c.digitSize / 100;
   const weight = (flip ? 12 : led ? 9 : 7) * ({ thin: 0.68, regular: 1, heavy: 1.27 })[c.weight];
   const pair = (digits, x, y, k, ink, half, scale) => {
     for (let i = 0; i < 2; i++) {
       const cx = x + (i * 2 - 1) * 34 * k, n = +digits[i];
-      if (c.face === 'matrix') matrixDigit(n, cx, y, k, weight, c.digit || 'accent');
+      if (c.face === 'matrix') matrixDigit(n, cx, y, k, weight, ink, tracks);
       else if (c.face === 'neon') {
         const glow = c.digit || palette?.accent || '#56E8FF';
         for (const [mult, opacity] of [[2.5,'19'], [1.55,'50'], [1,'FF']]) numeral(n, cx, y, k, weight * mult, glow + opacity, false);
         numeral(n, cx, y, k, weight * 0.36, '#FFFFFF', false);
-      } else numeral(n, cx, y, k, weight, ink, led, half, scale);
+      } else numeral(n, cx, y, k, weight, ink, led, half, scale, tracks);
     }
   };
   const cy = footer ? (wide ? 64 : 58) : 78;
-  if (flip) {
-    const motion = flipState(id, [hours, minutes].join(''));
+  if (hasTiles(c)) {
     const w = wide ? 144 : 67, h = wide ? (footer ? 100 : 128) : 72, gap = wide ? 8 : 4;
     const top = cy - h / 2, r = wide ? 13 : 9, face = [...(palette?.flap ?? THEMES.night.flap)];
     if (c.tile) {
@@ -416,7 +430,7 @@ function digital(c, d, day, id) {
       face[3] = mix(rgb(c.tile),[0,0,0],0.52);
     }
     if (c.digit) face[2] = c.digit;
-    const k = Math.min((w - (wide ? 20 : 9)) / (116 + weight), (h - 18) / (80 + weight));
+    const k = digitScale * Math.min((w - (wide ? 20 : 9)) / (116 + weight), (h - 18) / (80 + weight));
     for (let i = 0; i < 2; i++) {
       const x = W / 2 + (i ? gap / 2 : -gap / 2 - w);
       rect(x, top, w, h, r, face[1]);
@@ -439,11 +453,22 @@ function digital(c, d, day, id) {
       for (const edge of [x + 1, x + w - 4]) rect(edge, cy - 4, 3, 8, 1.4, face[3]);
     }
   } else {
-    const k = Math.min((W - (c.face === 'big' ? 6 : wide ? 44 : 22)) / (278 + weight), (footer ? 88 : 112) / (80 + weight));
-    const ink = c.digit || (led ? 'accent' : 'fg');
-    pair(hours, W / 2 - 81 * k, cy, k, ink);
-    pair(minutes, W / 2 + 81 * k, cy, k, ink);
-    for (const sign of [-1, 1]) dot(W / 2, cy + sign * 16 * k, k * (led ? 5 : 5.6), c.face === 'neon' ? (palette?.accent || '#56E8FF') : 'accent');
+    const gap = 81 + c.spacing;
+    const k = digitScale * Math.min((W - (c.face === 'big' ? 6 : wide ? 44 : 22)) / (2 * gap + 116 + weight), (footer ? 88 : 112) / (80 + weight));
+    const ink = c.digit || (led || c.face === 'matrix' ? 'accent' : 'fg');
+    for (const [i, next] of [hours, minutes].entries()) {
+      const x = W / 2 + (i ? gap : -gap) * k;
+      const prev = motion && motion.old.slice(2*i, 2*i+2);
+      if (!motion || prev === next) pair(next, x, cy, k, ink);
+      else {
+        // 没有不透明的翻牌遮挡时只画朝向用户的两个半面，避免新旧数字叠影。
+        const up = motion.projection > 0, scale = Math.abs(motion.projection);
+        pair(up ? prev : next, x, cy, k, ink, up ? 1 : -1);
+        if (scale > 0.045) pair(up ? prev : next, x, cy, k, ink, up ? -1 : 1, scale);
+      }
+    }
+    const sep = c.face === 'neon' ? (c.digit || palette?.accent || '#56E8FF') : bareTime(c) ? ink : 'accent';
+    if (c.colon) for (const sign of [-1, 1]) dot(W / 2, cy + sign * 16 * k, k * (led ? 5 : 5.6), sep);
   }
   if (!footer) return;
   // 秒和上下午独立占位，小尺寸也能同时阅读。
@@ -502,17 +527,22 @@ function drawClock(c, id) {
     return;
   }
   const time = `${c.h12 ? H % 12 || 12 : two(H)}:${two(M)}`, half = c.h12 ? (H < 12 ? L('上午', 'AM') : L('下午', 'PM')) : '', sec = seconds(id) ? two(S) : '';
+  if (bareTime(c)) {
+    const w = wide ? 324 : 156;
+    bold(2, 0, w - 4, 156, (wide ? 102 : 50) * c.digitSize / 100, 'c', c.digit || 'fg', c.colon ? time : time.replace(':',''));
+    return;
+  }
   if (!wide) {
     bold(16, 18, 124, 18, 13, 'l', 'accent', WEEK[v.w]);
     text(64, 18, 76, 18, 12, 'r', 'fg2', [half, sec].filter(Boolean).join('  '));
-    bold(8, 42, 140, 56, 48, 'c', 'fg', time);
+    bold(8, 42, 140, 56, 48 * c.digitSize / 100, 'c', c.digit || 'fg', time);
     text(16, 102, 124, 18, 13, 'l', 'fg', date);
     text(16, 120, 124, 18, 12, 'l', 'fg2', moon || L(`第 ${weekNo(day)} 周`, `Week ${weekNo(day)}`));
     return;
   }
   bold(20, 16, 180, 20, 14, 'l', 'accent', WEEK[v.w]);
   text(150, 16, 154, 20, 13, 'r', 'fg2', half);
-  bold(17, 38, 240, 84, 76, 'l', 'fg', time);
+  bold(17, 38, 240, 84, 76 * c.digitSize / 100, 'l', c.digit || 'fg', time);
   if (sec) bold(240, 84, 64, 26, 22, 'r', palette?.accent || '#FF9500', sec);
   text(20, 122, 180, 18, 13, 'l', 'fg', date);
   text(124, 122, 180, 18, 13, 'r', 'fg2', moon || L(`第 ${weekNo(day)} 周`, `Week ${weekNo(day)}`));
@@ -987,7 +1017,7 @@ function show(id) {
   if (!visible(id) || !box[id]) return;
   drawScale = scaleOf(id);
   ops = []; zones[id] = [];
-  const plate = background(c);
+  const plate = background(bareTime(c) ? { ...c, material:'none' } : c);
   DRAW[kind(id)](c, id);
   palette = null;
   const [w,h] = SIZES[c.size].map(n1);
@@ -1066,7 +1096,7 @@ function tick(force = false) {
 }
 
 // ---------- 整套主题只包含外观和表盘，不带城市、倒数日、位置或权限 ----------
-const styleKeys = type => type === 'clock' ? ['face','weight','info','animation'] : type === 'spectrum' ? ['mode','density','ramp'] : [];
+const styleKeys = type => type === 'clock' ? ['face','weight','info','animation','onlyDigits','tiles','colon','tracks','digitSize','spacing'] : type === 'spectrum' ? ['mode','density','ramp'] : [];
 function styleOf(id) {
   const c = cfg[id], style = appearanceOf(c);
   for (const k of styleKeys(kind(id))) style[k] = c[k];
@@ -1119,70 +1149,99 @@ async function transfer(exporting) {
 // ---------- 面板和菜单 ----------
 
 let editColor = 'start', pendingRemove = '', tab = 'clock', section = 'content', undo = null, oops = '';
-const sizeRow = id => ({ tag: 'select', options: [...HAS[kind(id)]].map(s => SIZE_NAME[s]), value: SIZE_NAME[cfg[id].size], act: `size:${id}` });
+const sizeRow = id => ({ tag: 'select', text:L('组件尺寸','Widget size'), options: [...HAS[kind(id)]].map(s => SIZE_NAME[s]), value: SIZE_NAME[cfg[id].size], act: `size:${id}` });
 const H12 = [L('24 小时', '24-hour'), L('12 小时', '12-hour')], SUN = [L('周一开始', 'From Monday'), L('周日开始', 'From Sunday')];
-const SECTION = { content: L('内容', 'Content'), look: L('外观','Style'), bg: L('背景','Backdrop'), layout: L('布局','Layout'), theme: L('主题','Themes') };
+const SECTION = { content: L('内容', 'Content'), look: L('外观','Style'), bg: L('背景','Backdrop'), layout: L('布局','Layout'), theme: L('全局主题','Themes') };
 const choices = (act, map, k, text = '') => ({ tag: 'select', act, options: Object.values(map), value: map[k], text, drop: !!text });
 const keyOf = (map, value) => Object.keys(map).find(k => map[k] === value);
-function appearance(id) {
-  const c = cfg[id], m = materials.includes(c.material) ? c.material : 'follow';
-  const rows = [{ tag: 'select', drop: true, text: L('材质', 'Material'), options: materials.map(k => MATERIAL[k]), value: MATERIAL[m], act: `material:${id}` }];
-  if (m === 'tint') rows.push(choices(`tone:${id}`, TONE, c.tone, L('配色', 'Palette')));
-  if (m !== 'none') rows.push({ tag: 'slider', text: L('圆角', 'Radius'), min: -1, max: 40, step: 1, value: c.radius, right: c.radius < 0 ? L('默认', 'Default') : c.radius + ' px', act: `radius:${id}` });
-  // 滑到最左端可单独恢复跟随，0% 是有效值。
-  function slider(k, label, min = 0, fallback = L('跟随', 'Inherit')) {
-    const value = c[k] < 0 ? min - 1 : Math.max(min, c[k]);
-    rows.push({ tag: 'slider', text: label, min: min - 1, max: 100, step: 1, value, right: value < min ? fallback : `${value}%`, act: `${k}:${id}` });
-  }
-  if (independent && m !== 'none' && !(m === 'tint' && c.back === 'image')) slider('alpha', L('底色不透明度', 'Background opacity'), m === 'solid' ? 90 : 0, ['paper', 'tint'].includes(m) ? L('默认', 'Default') : undefined);
-  if (independent && ['follow', 'liquid', 'frost'].includes(m)) slider('blur', L('模糊度', 'Blur'));
-  rows.push(choices(`ink:${id}`, INK, c.ink, L('文字', 'Text')));
-  if (c.accent) rows.push({ tag: 'button', text: L('清除强调色', 'Clear accent'), act: `clearAccent:${id}` });
-  rows.push({ tag: 'input', text: L('强调色', 'Accent') + '  ' + (c.accent || '#FF9052') + L('，输入色值后回车', ' · Enter to apply'), act: `accent:${id}` });
-
-  if (!independent) rows.push({ tag: 'text', dim: true, size: 11, text: L('独立玻璃材质和强度需要 API 9', 'Individual glass settings require API 9') });
-  if (Object.keys(LOOK).some(k => c[k] !== LOOK[k])) rows.push({ tag: 'button', text: L('重置此组件外观', 'Reset appearance'), act: `inherit:${id}` });
-  return rows;
-}
 const button = (text, act) => ({ tag:'button', text, act });
 const toggle = (text, check, act) => ({ tag:'switch', text, check, act });
 const hint = text => ({ tag:'text', text, dim:true, size:11 });
 const slider = (text, act, min, max, value, step = 1) => ({ tag:'slider', text, act, min, max, value, step, right:value + '%' });
-const SWATCHES = ['#15161C','#173D41','#253A67','#413468','#8B3952','#BA593C','#E2C8A3','#F4EFE8'];
+const SWATCHES = ['#FFFFFF','#F4EFE8','#FFD77A','#FF9E60','#FF8091','#D5ADFF','#83CEFF','#7AF2BF',
+  '#000000','#15161C','#59432C','#BA593C','#8B3952','#413468','#253A67','#173D41'];
 const CHIP = { start:L('底色','Base'), end:L('结束色','End'), accent:L('强调色','Accent'), tile:L('翻牌','Tile'), digit:L('数字','Digits') };
-function backdrop(id) {
-  const c = cfg[id], rows = [
-    { tag:'select', drop:true, text:L('材质','Material'), options: materials.map(k => MATERIAL[k]), value:MATERIAL[c.material], act:`material:${id}` },
-    button(L('去掉背景','Remove plate'), 'bare'),
-    { ...choices('back', BACK, c.back), text:L('自定义背景，选择后启用','Select a custom background') },
-  ];
-  if (c.material !== 'tint') rows.push(button(L('启用自定义背景', 'Enable custom background'), 'custom'));
-  if (c.back === 'image') {
-    rows.push(hint(L('将图片放入 DeskGlaze 的 plugins-data/'+ID+' 目录，再输入文件名，不含空格。', 'Place an image in plugins-data/'+ID+' and enter its filename without spaces.')),
-      { tag:'input', act:'picture', text:c.image || L('例如 bg.jpg，回车应用','Enter bg.jpg, then press Enter') },
-      slider(L('暗色遮罩','Dark overlay'), 'shade', 0, 100, c.shade));
-    if (c.image) rows.push(hint(c.image));
-  } else {
-    const fields = { start:CHIP.start };
-    if (c.back === 'gradient') fields.end = CHIP.end;
-    fields.accent = CHIP.accent;
-    if (c.face === 'flip') fields.tile = CHIP.tile;
-    if (c.face && !['hands','digits'].includes(c.face)) fields.digit = CHIP.digit;
-    if (!fields[editColor]) editColor = 'start';
-    const theme = THEMES[c.tone];
-    const value = c[editColor] || ({ start:theme.bg, end:theme.track, accent:theme.accent, tile:theme.flap[0], digit:theme.flap[2] })[editColor];
-    rows.push(choices('colorField',fields,editColor),
-      { tag:'canvas', w:320, size:38, act:'swatch', draw:SWATCHES.map((v,i) => `rect ${i * 40 + 4} 2 32 28 8 ${v}`) },
-      { tag:'input', act:'colorValue', text:CHIP[editColor] + '  ' + value + L('，输入 #RRGGBB 后回车',' · Enter #RRGGBB') },
-      slider(L('底色不透明度','Opacity'), 'opacity', 0, 100, c.alpha < 0 ? 100 : c.alpha),
-      button(L('恢复色板默认颜色','Restore palette colors'),'restoreColors'));
+const SURFACE = { none:L('无背景','None'), ...BACK, host:L('材质','Material') };
+const surface = c => c.material === 'tint' ? c.back : c.material === 'none' ? 'none' : 'host';
+const TIME_ONLY = L('只留数字','Digits only');
+function colorFields(c) {
+  if (section === 'bg') {
+    if (bareTime(c) || c.material !== 'tint' || c.back === 'image') return [];
+    return c.back === 'gradient' ? ['start','end'] : ['start'];
   }
+  const fields = clockText(c) ? ['digit'] : [];
+  if (hasTiles(c)) fields.push('tile');
+  if (!bareTime(c) && (!c.ramp || c.ramp === 'accent')) fields.push('accent');
+  return fields;
+}
+function colorControls(c) {
+  const fields = colorFields(c);
+  if (!fields.length) return [];
+  if (!fields.includes(editColor)) editColor = fields[0];
+  const value = c[editColor], rows = [];
+  if (fields.length > 1) rows.push(choices('colorField',Object.fromEntries(fields.map(k => [k,CHIP[k]])),editColor));
+  rows.push({tag:'row',icon:'E790',text:CHIP[editColor],right:value || L('自动','Auto'),color:value || 'fg2'});
+  const draw = [];
+  SWATCHES.forEach((ink,i) => {
+    const x = i % 8 * 40 + 5, y = Math.floor(i / 8) * 34 + 2;
+    draw.push(`rect ${x-1} ${y-1} 32 30 9 track`,`rect ${x} ${y} 30 28 8 ${ink}`);
+    if (ink === value) draw.push(`poly 2 ${lightSurface(ink) ? '#141518' : '#FFFFFF'} ${x+8} ${y+14} ${x+13} ${y+19} ${x+22} ${y+9}`);
+  });
+  rows.push({tag:'canvas',w:320,size:76,act:'swatch',draw},
+    {tag:'input',act:'colorValue',text:CHIP[editColor] + L(' · 输入 #RRGGBB 后回车',' · Enter #RRGGBB')});
+  if (value) rows.push(button(L('恢复自动颜色','Use automatic color'),'clearColor'));
+  return rows;
+}
+function appearance(id) {
+  const c = cfg[id], rows = [];
+  if (clockText(c)) {
+    if (c.face !== 'digits') rows.push({ ...choices('weight',WEIGHT,c.weight),text:L('数字粗细','Digit weight') });
+    rows.push(slider(L('数字大小','Digit size'),'digitSize',60,100,c.digitSize,5));
+    if (!hasTiles(c)) {
+      if (c.face !== 'digits') rows.push({ ...slider(L('时分间距','Extra spacing'),'spacing',0,24,c.spacing),right:c.spacing ? '+' + c.spacing : L('默认','Default') });
+      if (c.face !== 'digits' || bareTime(c)) rows.push(toggle(L('显示冒号','Show colon'),c.colon,'colon'));
+    }
+    if (!bareTime(c) && ['matrix','led'].includes(c.face)) rows.push(toggle(L('显示未亮笔画','Show unlit segments'),c.tracks,'tracks'));
+  }
+  if (!bareTime(c) && !c.ramp) rows.push(choices(`ink:${id}`, INK, c.ink, L('文字明暗','Text contrast')));
+  if (c.ramp) rows.push(choices('ramp',RAMP,c.ramp,L('频谱配色','Spectrum colors')));
+  rows.push(...colorControls(c));
+  rows.push({tag:'gap'},button(L('恢复此组件的外观和背景','Reset style and background'),'inherit:'+id));
+  return rows;
+}
+function backdrop(id) {
+  const c = cfg[id], m = c.material, mode = surface(c);
+  if (bareTime(c)) return [hint(L('「只留数字」已隐藏全部背景，之前的设置仍保留。','Digits only hides the background. Your settings are saved.')),
+    button(L('关闭「只留数字」并恢复背景','Turn off Digits only'),'onlyDigits:'+id+':0')];
+  const rows = [choices('back',SURFACE,mode)];
+  if (mode === 'host') {
+    const keys = materials.filter(k => k !== 'tint' && k !== 'none');
+    rows.push(choices('material:'+id,Object.fromEntries(keys.map(k=>[k,MATERIAL[k]])),keys.includes(m) ? m : 'follow',L('材质','Material')));
+    if (!independent) rows.push(hint(L('独立玻璃材质需要 API 9','Individual glass settings require API 9')));
+  } else if (mode === 'image') {
+    rows.push(hint(L('图片放在 plugins-data/'+ID+' 中，输入文件名后回车。','Place the image in plugins-data/'+ID+' and enter its filename.')),
+      {tag:'input', act:'picture', text:c.image || L('例如 bg.jpg','Example: bg.jpg')},
+      slider(L('暗色遮罩','Dark overlay'),'shade',0,100,c.shade));
+  } else if (mode !== 'none') {
+    rows.push(choices('tone:'+id,TONE,c.tone,L('基础配色','Palette')), ...colorControls(c));
+  }
+  function intensity(key, label, min=0) {
+    const v = c[key] < 0 ? min - 1 : Math.max(min,c[key]);
+    rows.push({ ...slider(label,key+':'+id,min-1,100,v),right:v < min ? L('默认','Default') : v+'%' });
+  }
+  if (mode !== 'none') {
+    if (independent && mode !== 'image') intensity('alpha',L('背景不透明度','Opacity'),m === 'solid' ? 90 : 0);
+    if (independent && ['follow','liquid','frost'].includes(m)) intensity('blur',L('模糊度','Blur'));
+    rows.push({ ...slider(L('圆角','Corner radius'),'radius:'+id,-1,40,c.radius),right:c.radius < 0 ? L('默认','Default') : c.radius+' px' });
+  }
+  if (c.face === 'flip') rows.push({ ...toggle(L('显示翻牌底板','Show flip tiles'),c.tiles,'tiles'),
+    sub:L('单独控制数字后面的两张牌','Control the two tiles behind the digits') });
   return rows;
 }
 const screenLabels = () => Object.fromEntries(displays().map((s,i) => [s.home || !i ? '' : s.id, (s.home || !i ? L('主屏','Primary') : L('屏幕 ','Screen ') + (i+1)) + ' · ' + Math.round(s.w) + '×' + Math.round(s.h)]));
 function layout(id) {
   const c = cfg[id], screens = screenLabels();
-  const rows = [slider(L('独立缩放','Widget scale'), 'scale',50,200,c.scale,5),
+  const rows = [sizeRow(id),slider(L('独立缩放','Widget scale'), 'scale',50,200,c.scale,5),
     toggle(L('锁定位置','Lock position'),c.lock,'lock'),
     { ...toggle(L('鼠标穿透','Click through'),c.pass,'pass'), sub:L('可从顶栏图标关闭穿透','Use the top bar icon to turn this off') }];
   if (Object.keys(screens).length > 1 || c.screen) {
@@ -1190,7 +1249,8 @@ function layout(id) {
     rows.push(button(L('移回主屏','Move to primary'),'home'));
     for (const key of Object.keys(screens).filter(Boolean)) rows.push({tag:'row',text:screens[key],check:key===c.screen,act:'screen:'+displays().findIndex(v => v.id === key)});
   }
-  rows.push(button(L('为此组件找空位','Find open space'),'relocate'));
+  rows.push(button(L('为此组件找空位','Find open space'),'relocate'),{tag:'gap'},
+    undo ? button(L('撤销恢复','Undo reset'),'undo') : button(L('恢复全部组件布局','Reset all positions'),'reset'));
   return rows;
 }
 function themeOptions() {
@@ -1208,16 +1268,17 @@ function options(id) {
   if (section === 'bg') return backdrop(id);
   if (section === 'layout') return layout(id);
   if (section === 'theme') return themeOptions();
-  const c = cfg[id], type = kind(id), v = [sizeRow(id)];
+  const c = cfg[id], type = kind(id), v = [];
   if (type === 'clock') {
     v.push(choices('face', FACE, c.face, L('表盘', 'Face')));
-    if (c.face !== 'hands' && c.face !== 'digits') {
+    if (clockText(c)) v.push({ ...toggle(TIME_ONLY,c.onlyDigits,'onlyDigits:'+id),
+      sub:L('隐藏背景、翻牌、日期和秒，关闭即可恢复','Hide backgrounds, tiles, date and seconds') });
+    if (!bareTime(c) && c.face !== 'hands' && c.face !== 'digits') {
       v.push(choices('info', INFO, !zh && c.info === 'lunar' ? 'week' : c.info, L('信息', 'Details')));
-      v.push({ ...choices('weight', WEIGHT, c.weight), text: L('数字粗细', 'Digit weight') });
     }
     if (c.face === 'flip') v.push(toggle(L('翻页动画','Flip animation'), c.animation, 'animation'));
     if (c.face !== 'hands') v.push({ tag: 'select', options: H12, value: H12[+c.h12], act: 'h12' });
-    v.push({ tag: 'switch', text: L('显示秒', 'Show seconds'), sub: L('省电和没人用时自动停', 'Pauses on battery saver and when idle'), check: c.sec, act: 'sec' });
+    if (!bareTime(c)) v.push(toggle(L('显示秒', 'Show seconds'),c.sec,'sec'));
     v.push({ tag:'input', act:'offset', text:L('固定时差，如 +08:00、-05:00','Fixed UTC offset, e.g. +08:00') });
     if (c.offset) v.push(button('UTC' + c.offset + L(' · 恢复本地时间',' · Use local time'), 'local'));
   }
@@ -1253,10 +1314,9 @@ function options(id) {
     if (c.spectrum && !permitted('spectrum')) v.push(hint(L('需要频谱权限','Spectrum permission required')));
   }
   if (type === 'spectrum') {
-    v.push(choices('mode',MODES,c.mode), choices('ramp',RAMP,c.ramp,L('颜色','Colors')),
+    v.push(choices('mode',MODES,c.mode),
       { ...choices('density',DENSITY,c.density), text:L('显示密度','Display density') },
       slider(L('灵敏度','Sensitivity'),'gain',20,300,c.gain,5),
-      button(L('透明背景','No background'),'bare'),
       hint(permitted('spectrum') ? L('跟随系统声音，静音时回落。高密度由五段频谱插值。','System audio, interpolated from five bands.') : L('请在插件设置中允许频谱权限','Enable spectrum access in plugin settings')));
   }
   if (type === 'agenda') {
@@ -1278,27 +1338,27 @@ function panel() {
     choices('tab',TAB,type,zh ? '' : 'Widget'),
     { ...toggle(label(tab),c.on,'on:'+tab), icon:ICON[type], sub:group.length > 1 ? `${group.indexOf(tab)+1} / ${group.length}` : '' },
     ...nav,
-    choices('section',SECTION,section),
+    {tag:'gap'}, choices('section',SECTION,section),
     ...(oops ? [{tag:'text',text:oops,size:12,color:'#E58F36'}] : []),
     ...options(tab),
-    {tag:'gap'},
-    undo ? button(L('撤销恢复','Undo reset'),'undo') : button(L('恢复默认布局','Reset layout'),'reset'),
-    {tag:'button',text:L('更多设置','More settings'),open:`:settings:${ID}`},
+    ...(section === 'content' ? [{tag:'gap'},{tag:'button',text:L('插件设置','Plugin settings'),open:`:settings:${ID}`}] : []),
   ]);
 }
 function menu(id) {
   if (!id) return desk.menu([{ text:L('管理小组件','Manage widgets'), icon:'ECA5', open:`:plugin:${ID}` }]);
-  const type = kind(id), c = cfg[id], v = [...HAS[type]].filter(s => s !== c.size).map(s => ({ text:L(`换成${SIZE_NAME[s]}尺寸`, SIZE_NAME[s]), icon:'E740', act:`size:${id}:${s}` }));
-  if (type === 'clock') for (const k of Object.keys(FACE)) if (k !== c.face) v.push({text:FACE[k],icon:'E823',act:`face:${k}:${id}`});
+  const type = kind(id), c = cfg[id], v = [];
+  if (clockText(c)) v.push({text:bareTime(c) ? L('恢复完整表盘','Restore clock') : TIME_ONLY,icon:'E823',act:`onlyDigits:${id}:${c.onlyDigits?0:1}`});
+  v.push({text:L('管理小组件','Manage widgets'),icon:'ECA5',act:'manage:'+id},
+    {text:L('调整外观','Style'), act:'style:'+id,icon:'E790'},
+    {text:L('更换背景','Background'), act:'background:'+id,icon:'EB9F'},
+    {text:L('尺寸与布局','Size and layout'), act:'layout:'+id,icon:'E740'}, {sep:true});
   if (type === 'weather' && city(c)) v.push({text:L('现在更新','Refresh'),icon:'E72C',act:'fetch:'+id});
   v.push({text:c.lock ? L('解锁位置','Unlock') : L('锁定位置','Lock'), act:'toggleLock:'+id},
-    {text:L('更换背景','Background'), act:'background:'+id,icon:'E790'},
-    {text:L('收起','Hide ') + label(id),icon:'ED1A',act:'on:'+id+':0'}, {sep:true},
-    {text:L('管理小组件','Manage widgets'),icon:'ECA5',act:'manage:'+id});
+    {text:L('收起','Hide ') + label(id),icon:'ED1A',act:'on:'+id+':0'});
   desk.menu(v);
 }
 function open(id, view = 'content') {
-  tab = id; section = view; oops = pendingRemove = '';
+  tab = id; section = view; oops = pendingRemove = editColor = '';
   panel(); desk.open(`:plugin:${ID}`);
 }
 
@@ -1354,17 +1414,24 @@ function edit(id, patch) {
   Object.assign(cfg[id],patch);
   subscriptions(); save(); show(id); plan();
 }
-const toggles = { h12:'clock', sec:'clock', animation:'clock', weekends:'cal', lunar:'cal', fest:'days', date:'days', updated:'weather', cover:'music', spectrum:'music', tomorrow:'agenda', past:'agenda' };
+const toggles = { h12:'clock', sec:'clock', animation:'clock', tiles:'clock', colon:'clock', tracks:'clock', weekends:'cal', lunar:'cal', fest:'days', date:'days', updated:'weather', cover:'music', spectrum:'music', tomorrow:'agenda', past:'agenda' };
 desk.on('act', ({act, text:raw}) => {
   const t = String(raw ?? ''), [a,b,d] = String(act).split(':');
   const type = kind(tab), c = cfg[tab], target = k => type === k ? tab : k;
   const set = patch => edit(tab,patch);
   oops = '';
   if (a !== 'remove') pendingRemove = '';
+  if (['tab','section','before','after','new','remove','back','face'].includes(a)) editColor = '';
   if (a === 'tab') tab = keyOf(TAB,t) ?? tab;
   if (a === 'section') section = keyOf(SECTION,t) ?? section;
   if (a === 'manage' && IDS.includes(b)) return open(b);
   if (a === 'background' && IDS.includes(b)) return open(b,'bg');
+  if (a === 'style' && IDS.includes(b)) return open(b,'look');
+  if (a === 'layout' && IDS.includes(b)) return open(b,'layout');
+  if (a === 'onlyDigits' && IDS.includes(b) && clockText(cfg[b])) edit(b,{onlyDigits:(d ?? t) === '1'});
+  if (type === 'clock' && (a === 'digitSize' || a === 'spacing') && t) {
+    set({[a]:a === 'spacing' ? int(+t,0,24,c.spacing) : int(+t,60,100,c.digitSize)});
+  }
   if (a === 'new') addWidget(type);
   if (a === 'remove') removeWidget(tab);
   if (a === 'before' || a === 'after') {
@@ -1390,7 +1457,7 @@ desk.on('act', ({act, text:raw}) => {
   if (a === 'relocate') moveScreen(tab,c.screen);
   if (IDS.includes(b) && ['material','ink','tone'].includes(a)) {
     const k = keyOf(({ material:MATERIAL, ink:INK, tone:TONE })[a], t);
-    if (k) edit(b, a === 'tone' ? { tone:k, start:'', end:'', tile:'', digit:'' } : { [a]:k });
+    if (k) edit(b, a === 'tone' ? { tone:k, start:'', end:'' } : { [a]:k });
   }
   if (['alpha','blur','radius'].includes(a) && IDS.includes(b) && t && Number.isInteger(+t)) {
     const min = a === 'alpha' && cfg[b].material === 'solid' ? 90 : 0;
@@ -1401,22 +1468,31 @@ desk.on('act', ({act, text:raw}) => {
     else oops = L('请输入六位色值，如 #FF9052','Use a hex color like #FF9052');
   }
   if (a === 'clearAccent' && IDS.includes(b)) edit(b,{accent:''});
-  if (a === 'inherit' && IDS.includes(b)) edit(b,LOOK);
+  if (a === 'inherit' && IDS.includes(b)) {
+    const patch = {...LOOK}, k = kind(b);
+    for (const key of (k === 'clock' ? ['digitSize','spacing','weight','colon','tracks','tiles','onlyDigits'] : k === 'spectrum' ? ['ramp'] : [])) patch[key] = FRESH[k][key];
+    edit(b,patch);
+  }
   if (a === 'bare') set({material:'none'});
-  if (a === 'custom') set({material:'tint'});
-  if (a === 'back' && keyOf(BACK,t)) set({ material:'tint',back:keyOf(BACK,t) });
+  if (a === 'back' && !bareTime(c)) {
+    const mode = keyOf(SURFACE,t);
+    if (mode === 'none') set({material:'none'});
+    else if (mode === 'host' && surface(c) !== 'host') set({material:'follow'});
+    else if (Object.hasOwn(BACK,mode)) set({ material:'tint',back:mode });
+  }
   if (a === 'colorField') editColor = keyOf(CHIP,t) ?? editColor;
   if (a === 'colorValue' || a === 'swatch') {
-    const ink = a === 'swatch' ? SWATCHES[Math.floor(Number(t.split(',')[0]) / 40)] : hex(t.trim());
-    if (ink) set({ material:['start','end'].includes(editColor) ? 'tint' : c.material, [editColor]:ink });
+    const [x,y] = t.split(',').map(Number);
+    const ink = a === 'swatch' ? SWATCHES[Math.floor(x / 40) + 8 * Math.floor(y / 34)] : hex(t.trim());
+    if (ink && colorFields(c).includes(editColor)) set({[editColor]:ink});
     else oops = L('请输入 #RRGGBB 格式的颜色','Enter a #RRGGBB color');
   }
-  if (a === 'restoreColors') set({ start:'',end:'',accent:'',tile:'',digit:'' });
+  if (a === 'clearColor' && colorFields(c).includes(editColor)) set({[editColor]:''});
   if (a === 'picture') {
     if (picture(t.trim())) set({material:'tint',back:'image',image:t.trim()});
     else oops = L('图片名不能包含路径或空格，例如 bg.jpg','Use a filename such as bg.jpg, without spaces');
   }
-  if ((a === 'shade' || a === 'opacity') && t && percent(+t) >= 0) set({material:'tint',[a === 'shade' ? 'shade' : 'alpha']:+t});
+  if (a === 'shade' && t && percent(+t) >= 0 && surface(c) === 'image') set({shade:+t});
   if (a === 'preset' && Object.hasOwn(TONE,b)) applyTheme(Object.fromEntries(TYPES.map(k => [k,{...LOOK,material:'tint',tone:b}])));
   if (a === 'useAll' || a === 'inheritAll') applyTheme(Object.fromEntries(TYPES.map(k => [k,a === 'useAll' ? appearanceOf(c) : LOOK])));
   if (a === 'undoTheme' && previousTheme) { applyTheme(previousTheme); previousTheme = null; }
