@@ -6,29 +6,36 @@ import assert from 'node:assert/strict';
 
 const src = fs.readFileSync(path.resolve(import.meta.dirname, '../main.js'), 'utf8');
 const IDS = ['clock', 'days', 'cal', 'weather', 'music'];
+const layerId = id => /^(clock|days|cal|weather|music|agenda|spectrum)([2-9]|1[0-6])?$/.test(id);
 const flush = () => new Promise(r => setImmediate(r));
 const clone = v => JSON.parse(JSON.stringify(v));
 const INKS = 'fg|fg2|accent|track|#[0-9A-F]{6}([0-9A-F]{2})?', NUM = '-?\\d+(\\.\\d+)?';
 const nums = n => `( ${NUM}){${n}}`;
+const CLOCK_OP = new RegExp(`^(ring${nums(4)} (0(\\.\\d+)?|1(\\.0+)?) (${INKS})|poly ${NUM} (${INKS})( ${NUM} ${NUM}){2,200})$`);
 const OP = new RegExp(`^(rect${nums(5)} (${INKS})|line${nums(5)} (${INKS})|circle${nums(3)} (${INKS})|icon${nums(3)} [0-9A-F]{4} (${INKS})|text${nums(5)} [lcr] (${INKS}) \\S[^;]*|sprite${nums(4)} \\d+ \\d+ \\d+ (sky|covers)\\.png)$`);
 
 /** 一个装着插件的假主程序 */
-function host({ api = 9, stored = {}, settings = {}, lang = 'zh', at = new Date(2026, 11, 28, 9, 41, 7).getTime(), net = 'ok' } = {}) {
+function host({ api = 11, permissions = ['calendar','spectrum','clipboard'], stored = {}, settings = {}, lang = 'zh', at = new Date(2026, 11, 28, 9, 41, 7).getTime(), net = 'ok' } = {}) {
   const h = { now: at, net, layers: new Map(), timers: new Map(), stored: clone(stored), opened: [], fetches: [], draws: {}, moves: 0, panel: null, menu: null, bar: null, on: {}, logs: [], most: 0 };
+  Object.assign(h,{ clip:'', schedule:[], reads:[], meter:new Set() });
   let seq = 0;
   class Clock extends Date { constructor(...a) { a.length ? super(...a) : super(h.now); } static now() { return h.now; } }
   const wait = (fn, ms, again) => { h.timers.set(++seq, { fn, at: h.now + Math.max(again ? 100 : 4, Number(ms) || 0), again: again && ms }); h.most = Math.max(h.most, h.timers.size); return seq; };
   const desk = {
+    permissions,
+    media: { onSpectrum(fn) { h.meter.add(fn); return () => h.meter.delete(fn); } },
+    calendar: { async events(from,to) { h.reads.push([from,to]); return h.schedule; } },
+    clipboard: { readText:async () => h.clip, writeText:async value => { h.clip = value; return true; } },
     lang, dark: true, api, settings: { city: '', unit: 'C', zoom: '100', icon: '1', ...settings },
     bar: v => { h.bar = v; }, menu: v => { assert(Array.isArray(v) && v.length <= 30); h.menu = clone(v); },
-    panel: v => { assert(Array.isArray(v) && v.length < 200); const s = JSON.stringify(v); assert(!/NaN|undefined|null|Infinity/.test(s), s); h.panel = JSON.parse(s); },
+    panel: v => { for (const row of v) if (row.tag === 'select') assert(row.options.includes(row.value) && row.options.length <= 8, JSON.stringify(row)); assert(Array.isArray(v) && v.length < 200); const s = JSON.stringify(v); assert(!/NaN|undefined|null|Infinity/.test(s), s); h.panel = JSON.parse(s); },
     open: v => h.opened.push(v),
-    on: (k, f) => { (h.on[k] ??= []).push(f); return () => {}; },
-    storage: { get: (k, d) => (k in h.stored ? clone(h.stored[k]) : d), set: (k, v) => { const s = JSON.stringify(v); assert(!/NaN|Infinity/.test(s)); h.stored[k] = JSON.parse(s); } },
+    on: (k, f) => { (h.on[k] ??= []).push(f); return () => { h.on[k] = h.on[k].filter(g => g !== f); }; },
+    storage: { remove:k => delete h.stored[k], get: (k, d) => (k in h.stored ? clone(h.stored[k]) : d), set: (k, v) => { const s = JSON.stringify(v); assert(!/NaN|Infinity/.test(s)); h.stored[k] = JSON.parse(s); } },
     layer(id, v) {
       if (v === null) return void h.layers.delete(id);
       for (const k of ['x', 'y', 'w', 'h', 'glass']) if (k in v && !(k === 'glass' && v[k] === null)) assert(Number.isFinite(v[k]), `${id}.${k}=${v[k]}`);
-      if (v.draw) { assert(v.draw.length <= 500); for (const o of v.draw) assert(OP.test(o), `${id}: ${o}`); h.draws[id] = (h.draws[id] ?? 0) + 1; } else h.moves++;
+      if (v.draw) { assert(v.draw.length <= 500); for (const o of v.draw) assert(OP.test(o) || (id.startsWith('clock') && CLOCK_OP.test(o)) || /^img [\d. ]+ [\w.-]+$/.test(o), `${id}: ${o}`); h.draws[id] = (h.draws[id] ?? 0) + 1; } else h.moves++;
       h.layers.set(id, { ...h.layers.get(id), ...v });
       assert(h.layers.size <= 16);
     },
@@ -70,7 +77,7 @@ function host({ api = 9, stored = {}, settings = {}, lang = 'zh', at = new Date(
   };
   h.check = () => {
     assert(h.timers.size <= 3, `定时器 ${h.timers.size} 个`);
-    for (const [id, l] of h.layers) { assert(IDS.includes(id)); assert(l.level === 'desktop' && (l.glass === null || l.glass > 0) && l.w > 0 && l.h > 0); }
+    for (const [id, l] of h.layers) { assert(layerId(id)); assert(l.level === 'desktop' && (l.glass === null || l.glass >= 0) && l.w > 0 && l.h > 0); }
   };
   return h;
 }
@@ -80,18 +87,193 @@ const apart = h => { const v = boxes(h); for (let i = 0; i < v.length; i++) for 
 const at = (h, id) => { const l = h.layers.get(id); return [Math.round(l.x), Math.round(l.y)]; };
 const texts = (h, id) => h.layers.get(id).draw.filter(o => o.startsWith('text')).map(o => o.split(' ').slice(8).join(' '));
 const tests = {
+  async 频谱可单独展示且共用订阅() {
+    const h = host(); h.space(); h.act('on:music','0');
+    assert.equal(h.meter.size,0);
+    h.act('on:spectrum','1'); assert.equal(h.meter.size,1);
+    const value = amplitudes => [...h.meter].forEach(fn => fn(amplitudes));
+    h.act('size:spectrum:w'); h.act('bare'); h.act('density','49');
+    const get = () => h.layers.get('spectrum');
+    assert.equal(get().w,520); assert.equal(get().glass,null);
+    for (const mode of ['音柱','镜像','波形','环形']) {
+      h.act('mode',mode); value([0,0,0,0,0]); const empty = get().draw.join(';');
+      value([0.1,0.7,0.5,0.95,0.55]); assert.notEqual(empty,get().draw.join(';'));
+      h.act('gain','80'); h.act('ramp','落日'); assert(get().draw.some(s => s.includes('#FFCA72')));
+    }
+    h.act('on:music','1'); h.act('spectrum','1'); h.send('media',{playing:true,title:'Test'});
+    assert.equal(h.meter.size,1);
+    const prev = h.draws.music;
+    value([0.9,0.8,0.4,0.2,0.1]); assert(h.draws.music>prev);
+    for (const off of [{idle:true},{saver:true},{full:true}]) {
+      h.space(off); assert.equal(h.meter.size,0); h.space(); assert.equal(h.meter.size,1);
+    }
+    h.act('on:spectrum','0'); assert.equal(h.meter.size,1);
+    h.send('media',{playing:false}); assert.equal(h.meter.size,0);
+    const g = host({permissions:[]}); g.space(); g.act('on:spectrum','1');
+    assert.equal(g.meter.size,0); assert(texts(g,'spectrum').some(t => t.includes('权限')));
+  },
+  async 多实例独立与迁移() {
+    const h = host({ stored:{state:{cfg:{clock:{face:'digits'}},events:[{n:'旧事件',m:4,d:8}],pin:0}} });
+    h.space(); assert(texts(h,'days').includes('旧事件'));
+    h.act('new'); h.act('face','霓虹'); h.act('offset','+09:30'); h.act('scale','120');
+    h.act('tab','倒数日'); h.act('new'); h.act('add','考试 03-12'); h.act('pin:0');
+    assert(texts(h,'days2').includes('考试')); assert(texts(h,'days').includes('旧事件'));
+    h.act('tab','天气'); h.act('city','杭州'); h.act('new'); h.act('city','成都'); await h.run(200);
+    assert.equal(h.fetches.length,4); assert(h.fetches.some(r => r.url.includes(encodeURIComponent('成都'))));
+    h.act('new'); h.act('city','成都'); await h.run(200); assert.equal(h.fetches.length,4);
+    const g = host({stored:h.stored}); g.space(); await g.run(50);
+    assert.equal(g.stored.state.cfg.clock.face,'digits');
+    assert.equal(g.stored.state.cfg.clock2.face,'neon');
+    assert.equal(g.stored.state.cfg.clock2.offset,'+09:30');
+    assert.equal(g.stored.state.cfg.clock2.scale,120);
+    assert.equal(g.stored.state.cfg.weather2.city,'成都');
+    assert.equal(g.fetches.length,0); assert(texts(g,'days2').includes('考试'));
+    g.act('after'); g.act('remove'); assert(g.layers.has('clock2'));
+    g.act('remove'); assert(!g.layers.has('clock2')); assert(g.layers.has('clock'));
+    for(let i=0;i<22;i++) g.act('new');
+    assert.equal(Object.keys(g.stored.state.cfg).length,16); g.check();
+  },
+  async 日程按需读取() {
+    const h = host(); h.space(); assert.equal(h.reads.length,0);
+    h.schedule = [{title:'过去',start:h.now-10000,end:h.now-5000},{title:'晨会',start:h.now-2000,end:h.now+50000},
+      {title:'明天全天',allDay:true,start:h.now+86400000,end:h.now+100000000}];
+    h.act('on:agenda','1'); await h.run(20);
+    const names = () => texts(h,'agenda');
+    assert(names().includes('晨会') && names().includes('明天全天') && !names().includes('过去'));
+    h.act('tomorrow','0'); h.act('past','1');
+    assert(names().includes('过去') && !names().includes('明天全天'));
+    h.schedule=[]; h.send('calendar.changed'); await h.run(20); assert(names().includes('暂无日程'));
+    h.act('on:agenda','0'); h.send('calendar.changed'); assert.equal(h.reads.length,2);
+    const g=host({permissions:[]});g.space();g.act('on:agenda','1');assert.equal(g.reads.length,0);
+  },
+  async 跨屏与穿透() {
+    const screens = [{id:'primary',home:true,w:1920,h:1080,scale:1},{id:'second',home:false,w:1280,h:720,scale:1.5}];
+    const h=host(); h.space({screens});
+    h.act('lock','1'); const start=at(h,'clock'); h.drag('clock',-150,200); assert.deepEqual(at(h,'clock'),start);
+    h.act('lock','0'); h.act('scale','125'); await h.run(500);
+    const l=h.layers.get('clock'); h.mouse('clock','down',l.x+10,l.y+10);
+    h.send('layer',{name:'clock',type:'move',button:0,x:1950,y:160,over:{screen:'second',x:55,y:160}});
+    h.mouse('clock','up',55,160); assert.equal(h.layers.get('clock').screen,'second');
+    assert.deepEqual(at(h,'clock'),[45,150]);
+    h.act('pass','1'); assert.equal(h.layers.get('clock').hit,false);
+    const g=host({stored:h.stored});g.space({screens});assert.deepEqual(at(g,'clock'),[45,150]);
+    g.space({screens:[screens[0]]});assert(!g.layers.has('clock'));
+    g.space({screens}); assert.equal(g.layers.get('clock').screen,'second');
+    g.act('home'); assert.equal(g.layers.get('clock').screen,null);
+    g.act('pass','0'); assert.equal(g.layers.get('clock').hit,true);
+  },
+  async 主题背景与导入校验() {
+    const h = host({settings:{city:'私有城市'}}); h.space();
+    h.act('section','背景'); h.act('back','渐变'); h.act('colorValue','#15223a');
+    h.act('colorField','结束色'); h.act('colorValue','#A14699'); h.act('opacity','50');
+    const draw=()=>h.layers.get('clock').draw;
+    assert(draw()[0].endsWith('#15223A80') && draw().some(o => o.endsWith('#A1469980')));
+    h.act('back','图片');h.act('picture','../bad.jpg');assert(!draw().some(o => o.startsWith('img ')));
+    h.act('picture','skyline.jpg'); assert(draw().some(o => o.endsWith('skyline.jpg')));
+    h.act('export'); await flush(); assert(h.clip.includes('skyline.jpg') && !h.clip.includes('私有城市'));
+    h.act('preset:pine'); assert(IDS.every(id => h.layers.get(id).draw[0].endsWith('#0D2824')));
+    h.act('import'); await flush(); assert(draw().some(o=>o.endsWith('skyline.jpg')));
+    h.act('undoTheme'); assert(draw()[0].endsWith('#0D2824'));
+    const x=JSON.parse(h.clip); x.styles.clock.image='../bad.jpg';h.clip=JSON.stringify(x);h.act('import');await flush();
+    assert(draw()[0].endsWith('#0D2824')); assert.equal(h.stored.state.cfg.clock.image,'');
+    h.check();
+  },
+  async 翻页动画与新增表盘() {
+    const h=host({at:new Date(2026,11,31,23,59,59,950).getTime()});h.space();
+    await h.run(500);assert(h.draws.clock>=6 && h.draws.clock<20); assert.equal(h.timers.size,1);
+    h.space({idle:true});const n=h.draws.clock;await h.run(60000);assert(h.draws.clock<=n+1);
+    h.space();
+    for (const face of ['点阵','霓虹','超大透明']) {
+      h.act('face',face);const l=h.layers.get('clock');
+      if(face==='点阵')assert(l.draw.filter(o=>o.startsWith('circle')).length>=140);
+      if(face==='霓虹')assert(l.draw.some(o=>o.startsWith('poly') && o.includes('19 ')));
+      if(face==='超大透明')assert(l.w>500 && l.glass===null);
+    }
+    const g=host({stored:h.stored});g.space();g.act('face','翻页');
+    assert.equal(g.layers.get('clock').w,324);
+    assert.equal(g.stored.state.cfg.clock.material,'tint');
+    g.act('section','背景');g.act('colorField','翻牌');g.act('colorValue','#343A58');
+    g.act('colorField','数字');g.act('colorValue','#EFCA88');
+    assert(g.layers.get('clock').draw.some(op=>op.includes('#343A58')));
+    assert(g.layers.get('clock').draw.some(op=>op.includes('#EFCA88')));
+  },
+  async 数字表盘与日期() {
+    for (const api of [5, 9, 11]) for (const face of ['flip', 'slim', 'led']) for (const size of ['s', 'm']) {
+      const h = host({ api, at: new Date(2026, 11, 31, 23, 59, 59).getTime() });
+      h.space();
+      h.act('face:' + face); h.act('size:clock:' + size); h.act('sec', '1'); h.act('h12', '12 小时');
+      h.act('info', '日期和农历'); h.act('weight', '粗');
+      assert.equal(h.stored.state.cfg.clock.face, face);
+      assert.equal(h.stored.state.cfg.clock.weight, 'heavy');
+      const t = () => texts(h, 'clock');
+      assert(t().includes('下午') && t().includes('59') && t().some(s => s.includes('周四')));
+      await h.run(1050);
+      assert(t().includes('上午') && t().includes('00') && t().some(s => s.includes('周五')));
+      for (const zoom of ['70', '160']) {
+        h.set({ zoom });
+        const l = h.layers.get('clock');
+        for (const op of l.draw.filter(o => o.startsWith('poly'))) {
+          const [, pen, , ...pts] = op.split(' ');
+          pts.forEach((s, i) => assert(+s >= pen / 2 && +s <= (i % 2 ? l.h : l.w) - pen / 2, op));
+        }
+      }
+      h.space({ saver: true }); assert(!t().includes('00') && t().includes('上午'));
+      h.act('info', '只看时间'); h.act('h12', '24 小时');
+      assert.equal(t().length, 0);
+      h.space(); h.check();
+    }
+    const h = host(); h.space(); h.act('size:clock:s'); h.act('face', '经典数字'); h.act('sec', '1'); h.act('h12', '12 小时');
+    assert(texts(h, 'clock').includes('上午  07'));
+  },
+  async 外观重启及复位() {
+    const h = host({ api: 11 }); h.space();
+    h.act('face', '极简'); h.act('info', '日期和农历'); h.act('section', '外观');
+    for (const id of IDS) {
+      h.act('material:' + id, '主题色板'); h.act('tone:' + id, '松石绿'); h.act('radius:' + id, '0');
+      h.act('accent:' + id, '#ffa40c');
+      assert(h.layers.get(id).draw[0].endsWith(' 0 #0D2824'));
+      h.act('accent:' + id, '#ff0000;circle 1 1 1 fg');
+      assert.equal(h.stored.state.cfg[id].accent, '#FFA40C');
+    }
+    const g = host({ stored: h.stored, lang: 'en' }); g.space();
+    assert(g.panel.find(e => e.act === 'info').value === 'Date and week');
+    g.act('inherit:clock'); assert.equal(g.layers.get('clock').glass, 24);
+    assert.equal(g.stored.state.cfg.clock.accent, '');
+    assert.equal(g.stored.state.cfg.clock.face, 'slim');
+    assert.equal(g.stored.state.cfg.days.accent, '#FFA40C');
+    g.act('material:clock', 'No background'); g.act('ink:clock', 'Light');
+    assert(g.layers.get('clock').draw[0].includes('#F6F4F1'));
+  },
+  async 组件内容与点击() {
+    const h = host({ settings: { city: '杭州' } }); h.space(); await h.run(1000);
+    const art = id => h.layers.get(id).draw.filter(o => o.startsWith('sprite')).length;
+    h.act('hours', '未来 3 小时'); h.act('updated', '0');
+    assert.equal(art('weather'), 4); assert(!texts(h, 'weather').some(t => t.includes('更新')));
+    h.net = 'off'; await h.run(31 * 60e3); assert(texts(h, 'weather').some(t => t.includes('没连上')));
+    h.act('date', '0'); assert(!texts(h, 'days').some(t => t.includes('年')));
+    h.act('weekends', '1'); assert(h.layers.get('cal').draw.some(s => s.endsWith('accent 6')));
+    h.act('cover', '0'); assert.equal(art('music'), 0);
+    for (const [s, cx] of [['m', 162], ['s', 78]]) {
+      h.act('size:music:' + s); await h.run(500);
+      const l = h.layers.get('music');
+      for (const type of ['down', 'up']) h.mouse('music', type, l.x + cx, l.y + 115);
+    }
+    assert.deepEqual(h.opened, [':playpause', ':playpause']);
+  },
   async 独立外观与旧配置() {
     const h = host({ stored: { state: { cfg: { clock: { face: 'digits' }, cal: { material: 'bad', alpha: 101, blur: '50' } } } } });
     h.space();
     const look = (g, id) => { const { material, alpha, blur } = g.layers.get(id); return [material, alpha, blur]; };
     for (const id of IDS) assert.deepEqual(look(h, id), ['follow', null, null]);
     assert.equal(h.stored.state.cfg.clock.face, 'digits');
+    h.act('section', '外观');
     const menu = h.panel.find(e => e.act === 'material:clock');
     assert(menu.drop && menu.options.includes('液态玻璃'));
     h.act('material:clock', '毛玻璃'); h.act('alpha:clock', '65'); h.act('blur:clock', '0');
     h.act('material:days', '液态玻璃'); h.act('blur:days', '100');
     h.drag('clock', -200, 80);
     const g = host({ stored: h.stored, lang: 'en' }); g.space();
+    g.act('section', 'Appearance');
     assert.deepEqual(look(g, 'clock'), ['frost', 0.65, 0]);
     assert.deepEqual(look(g, 'days'), ['liquid', null, 1]);
     assert.deepEqual(look(g, 'music'), ['follow', null, null]);
@@ -107,7 +289,7 @@ const tests = {
   },
   async 自绘切换及旧主程序() {
     for (const api of [5, 9]) {
-      const h = host({ api }); h.space();
+      const h = host({ api }); h.space(); h.act('section', '外观');
       for (const id of IDS) {
         h.act(`material:${id}`, '纸张（自绘）');
         h.act(`alpha:${id}`, '50');
@@ -122,7 +304,8 @@ const tests = {
         assert.equal(h.layers.get(id).glass, 24);
       }
       if (api < 9) {
-        assert(!h.panel.some(e => e.tag === 'slider'));
+        assert(!h.panel.some(e => e.act === 'alpha:clock' || e.act === 'blur:clock'));
+        assert(h.panel.some(e => e.act === 'radius:clock'));
         assert(!('material' in h.layers.get('clock')));
       }
       h.check();
@@ -155,7 +338,7 @@ const tests = {
   },
   async 不重复画也不空转() {
     const h = host(); h.space(); await h.run(500);
-    const n = { ...h.draws }; await h.run(3600e3);
+    h.act('animation','0'); const n = { ...h.draws }; await h.run(3600e3);
     assert(h.draws.clock - n.clock <= 61 && h.draws.clock - n.clock >= 59, `一小时画了 ${h.draws.clock - n.clock} 次`);
     assert.deepEqual([h.draws.cal, h.draws.days, h.draws.music], [n.cal, n.days, n.music]);
     h.act('sec', '1'); const a = h.draws.clock; await h.run(60e3); assert(Math.abs(h.draws.clock - a - 60) <= 1);
@@ -187,13 +370,13 @@ const tests = {
   async 倒数日() {
     const h = host(); h.space(); h.act('size:days:m'); h.act('tab', '倒数日');
     for (const t of ['生日 05-20', '考试 2027年6月7日', '妈妈生日 农历8-15', '在一起 2020-01-01', '12-28', '闰日 2-29']) h.act('add', t);
-    assert.equal(h.stored.state.events.length, 6);
+    assert.equal(h.stored.state.cfg.days.events.length, 6);
     for (const t of ['', '没有日期', '坏 13-40', '坏 2027-02-30', '坏 0-0']) h.act('add', t);
-    assert.equal(h.stored.state.events.length, 6); assert(h.panel.some(e => e.text?.startsWith('没看懂日期')));
+    assert.equal(h.stored.state.cfg.days.events.length, 6); assert(h.panel.some(e => e.text?.startsWith('没看懂日期')));
     assert(texts(h, 'days').includes('今天'));
     const row = n => h.panel.find(e => e.tag === 'row' && e.text === n);
     assert.equal(row('妈妈生日').sub, '2027年9月15日 · 农历 · 每年'); assert.equal(row('考试').right, '还有 161 天'); assert.equal(row('在一起').right, '过去 2553 天'); assert.equal(row('闰日').sub, '2027年2月28日 · 每年');
-    h.act('pin:3'); assert(texts(h, 'days').includes('2553')); h.act('del'); assert.equal(h.stored.state.events.length, 5); assert.equal(h.stored.state.pin, -1);
+    h.act('pin:3'); assert(texts(h, 'days').includes('2553')); h.act('del'); assert.equal(h.stored.state.cfg.days.events.length, 5); assert.equal(h.stored.state.cfg.days.pin, -1);
   },
   async 农历和节气() {
     const h = host(); h.space(); h.act('size:cal:l');
@@ -258,6 +441,6 @@ async function monkey(seed) {
 let bad = 0;
 const run = async (name, f) => { try { await f(); console.log(`✓ ${name}`); } catch (e) { bad++; console.error(`✗ ${name}\n${e.stack}`); } };
 for (const [k, f] of Object.entries(tests)) await run(k, f);
-const many = Number(process.argv[2]) || 12;
-await run(`随机操作 ${many} 轮`, async () => { for (let i = 0; i < many; i++) try { await monkey(i); } catch (e) { e.stack = `种子 ${i}\n${e.stack}`; throw e; } });
+const many = Number(process.argv[2] ?? 12);
+if (many) await run(`随机操作 ${many} 轮`, async () => { for (let i = 0; i < many; i++) try { await monkey(i); } catch (e) { e.stack = `种子 ${i}\n${e.stack}`; throw e; } });
 process.exit(bad ? 1 : 0);
